@@ -153,9 +153,48 @@ def parse_choice(text, grid):
     return None
 
 
+POS_WORDS = {1: "top-left", 2: "top-right", 3: "bottom-left", 4: "bottom-right"}
+
+
+def build_cells_prompt(target, grid, n_cells, cell_w, cell_h, wording="element"):
+    """Prompt for the 'cells' mode: each grid cell is passed as a separate image."""
+    names = []
+    for i in range(n_cells):
+        r, c = divmod(i, grid)
+        names.append(f"IMAGE {i + 1}=row {r + 1} col {c + 1}")
+    if wording == "center":
+        q = "Which IMAGE number contains the CENTER of the target element? Only one image can be right."
+    else:
+        q = ("Which IMAGE number shows the target element? Only one image can be right. "
+             "If the element is split across two images, pick the image that contains most of it.")
+    return (
+        f"You get {n_cells} images. Each one is a crop of ONE cell of a {grid}x{grid} grid cut out of a "
+        f"desktop screenshot ({cell_w}x{cell_h} px per cell on screen, zero-based row/column).\n"
+        + ", ".join(names) + ".\n"
+        + f"TARGET: {target}\n"
+        + q + " Reply with ONLY the single number (e.g. 2)."
+    )
+
+
+def _fit(im, long_side):
+    """Resize crop so its longer side equals long_side (upscale small crops; never downscale)."""
+    w, h = im.size
+    m = max(w, h)
+    if not long_side or m >= long_side:
+        return im
+    s = long_side / m
+    return im.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS)
+
+
 def locate(img, target, grid=2, model=MODEL, max_side_stop=24, max_steps=14,
-           with_context=False, pad_frac=0.15, trace_dir=None, verbose=True, retries=1):
-    """Find target on img. Returns dict with point, trace, timing, usage."""
+           with_context=False, pad_frac=0.15, trace_dir=None, verbose=True, retries=1,
+           mode="cells", upscale=None, wording="element"):
+    """Find target on img. Returns dict with point, trace, timing, usage.
+
+    mode="cells": each grid cell crop is sent as its own image (no overlay reading).
+    mode="overlay": a single annotated crop with numbered cells (legacy).
+    upscale: if set, cell crops are upscaled so their longer side is at least this many px.
+    """
     W, H = img.size
     region = (0, 0, W, H)
     trace = []
@@ -164,12 +203,24 @@ def locate(img, target, grid=2, model=MODEL, max_side_stop=24, max_steps=14,
     calls = 0
     answer = None
     for step in range(max_steps):
-        crop, crop_box = render_region(img, region, grid, pad_frac=pad_frac)
-        prompt = build_prompt(target, grid, with_context, region, (W, H))
-        images = ([render_context(img, region)] if with_context else []) + [crop]
-        if trace_dir:
-            os.makedirs(trace_dir, exist_ok=True)
-            crop.save(os.path.join(trace_dir, f"step{step:02d}.png"))
+        if mode == "cells":
+            cells = [cell_region(region, grid, i) for i in range(1, grid * grid + 1)]
+            images = [_fit(img.crop(c), upscale) for c in cells]
+            cell_w = (region[2] - region[0]) / grid
+            cell_h = (region[3] - region[1]) / grid
+            prompt = build_cells_prompt(target, grid, len(cells), int(cell_w), int(cell_h), wording)
+            crop_box = cells[0]
+            if trace_dir:
+                os.makedirs(trace_dir, exist_ok=True)
+                for i, im in enumerate(images, 1):
+                    im.save(os.path.join(trace_dir, f"step{step:02d}_cell{i}.png"))
+        else:
+            crop, crop_box = render_region(img, region, grid, pad_frac=pad_frac)
+            prompt = build_prompt(target, grid, with_context, region, (W, H))
+            images = ([render_context(img, region)] if with_context else []) + [crop]
+            if trace_dir:
+                os.makedirs(trace_dir, exist_ok=True)
+                crop.save(os.path.join(trace_dir, f"step{step:02d}.png"))
         r = None
         for attempt in range(retries + 1):
             r = evren.vlm(model, prompt, images, max_tokens=8, temperature=0.0)
@@ -178,9 +229,11 @@ def locate(img, target, grid=2, model=MODEL, max_side_stop=24, max_steps=14,
             tokens["prompt"] += u.get("prompt_tokens", 0)
             tokens["completion"] += u.get("completion_tokens", 0)
             answer = parse_choice(r["text"], grid)
+            if mode == "cells" and answer == 0:
+                answer = None  # no "not visible" option in cells mode; ask again
             if answer is not None:
                 break
-            prompt += f"\nInvalid reply {r['text']!r}. Reply with a single number."
+            prompt += f"\nInvalid reply {r['text']!r}. Reply with a single number 1-{grid * grid}."
         if verbose:
             print(f"  step {step}: region={region} size={region[2]-region[0]}x{region[3]-region[1]} "
                   f"reply={r['text']!r} -> {answer} ({r['latency']:.2f}s)")
@@ -229,11 +282,13 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--gt", default=None, help="x,y ground truth point for error calc")
     ap.add_argument("--crop", action="store_true", help="save 220x220 crop around the point")
+    ap.add_argument("--mode", choices=["cells", "overlay"], default="cells")
     a = ap.parse_args()
     img = Image.open(a.image).convert("RGB")
     t0 = time.time()
     res = locate(img, a.target, grid=a.grid, model=a.model, max_side_stop=a.max_side,
-                 max_steps=a.max_steps, with_context=a.context, pad_frac=a.pad, trace_dir=a.trace_dir)
+                 max_steps=a.max_steps, with_context=a.context, pad_frac=a.pad, trace_dir=a.trace_dir,
+                 mode=a.mode)
     print(json.dumps({k: v for k, v in res.items() if k != "trace"}, default=str))
     if res["ok"]:
         pt = res["point"]
