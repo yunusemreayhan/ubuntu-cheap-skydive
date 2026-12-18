@@ -19,7 +19,7 @@ TARGETS = [
     ("the 'Sign up' button", (1526, 197, 1627, 236)),
     ("the 'Log in' button", (1421, 197, 1516, 236)),
     ("the 'Pricing' nav link", (1190, 206, 1249, 227)),
-    ("the 'Contact Sales' link", (1288, 153, 1403, 172)),
+    ("the 'Contact Sales' link", (1551, 153, 1641, 172)),
     ("the 'Blog' nav link", (1293, 153, 1325, 172)),
     ("the 'Agree & proceed' button", (1461, 941, 1669, 977)),
     ("the 'Decline all' button", (1461, 982, 1669, 1017)),

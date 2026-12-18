@@ -29,7 +29,34 @@ Steps: 1920x1080 -> 960x540 -> 480x270 -> 240x135 -> 120x67 -> 60x33 -> 30x16 (~
 - `proto/locate.py` — recursive quadrant grounding loop + trace/marker output.
 - `proto/exp.py` — comparison harness on a frozen screenshot.
 
-## Results so far (`proto/eval.py`, frozen 1920x1080 screenshot, 10 targets)
+## Tried kiro's 5 ideas one by one (`proto/quad.py`, `proto/eval_quad.py`)
+
+| idea | result | verdict |
+|---|---|---|
+| baseline cells-mode (cells as 4 images, overlap 0) | 7/10, 5 calls, ~2.7s | starting point |
+| 1. beam search width 2 (first-token logprobs) | 8/10, 7.2 calls | helps a bit, costs 2x calls |
+| 2. overlapping cells (25%) | **9/10**, 7 calls, ~4s | works |
+| 3. context padding on cells (0.5 cell + red outline) | 7/10 | no gain, worse on nav links |
+| 4. shifted-grid ensemble (from 200-250px) | 7-8/10 | no gain |
+| 5. clef verification gate (confidence < 0.6) | 8/10, 5.7 calls | no net gain, slow |
+| 2+1 combined | 8/10 | worse than 2 alone |
+
+Also tested: binary splits (2 images, "left half / right half") = 7/10 with overlap 0.15,
+single-image quadrant question = 3/10 recursively (great 10/10 at step 0, bad after).
+
+Ground truth note: the original `Contact Sales` bbox was wrong (it pointed at "Get Support").
+Corrected bbox = x 1551..1641, so runs before this fix under-counted by 1 on that target.
+
+### Working combination: `proto/hybrid.py` -> 10/10
+Binary 2-image splits while the region's longer side > 250 px, then 2x2 overlapping
+(25%) cell crops until <= 100 px. **10/10 hits, 8 calls, ~3.1 s per target** on the frozen set.
+With overlap 0 it is 8/10, so the overlap in the fine phase is what earns the last two.
+
+```bash
+python3 proto/hybrid.py --image shots/frozen_do.png --target "the 'Decline all' button"
+```
+
+## Earlier results (`proto/eval.py`, frozen 1920x1080 screenshot, 10 targets)
 
 Hit = final point lands inside the element's bounding box.
 
