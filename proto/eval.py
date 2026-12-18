@@ -34,14 +34,14 @@ def inside(pt, box):
     return box[0] <= x <= box[2] and box[1] <= y <= box[3]
 
 
-def run(grid=2, upscale=None, wording="element", model="qwen3-vl-30b", max_side=24, verbose=False):
+def run(grid=2, upscale=None, wording="element", model="qwen3-vl-30b", max_side=24, verbose=False, mode="cells", badge="corner", votes=1):
     img = Image.open(IMG).convert("RGB")
     results = []
     for name, box in TARGETS:
         gx, gy = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
         t0 = time.time()
         res = locate.locate(img, name, grid=grid, model=model, max_side_stop=max_side,
-                            mode="cells", upscale=upscale, wording=wording, verbose=verbose)
+                            mode=mode, upscale=upscale, wording=wording, verbose=verbose, badge=badge, votes=votes)
         if res["ok"]:
             px, py = res["point"]
             err = ((px - gx) ** 2 + (py - gy) ** 2) ** 0.5
@@ -58,7 +58,7 @@ def run(grid=2, upscale=None, wording="element", model="qwen3-vl-30b", max_side=
             print(f"MISS {name:46s} FAIL {res['reason']} calls={res['calls']} "
                   f"ans={[t['answer'] for t in res['trace']]}")
     hits = sum(1 for r in results if r["hit"])
-    print(f"\nSUMMARY grid={grid} upscale={upscale} wording={wording} model={model}: "
+    print(f"\nSUMMARY grid={grid} upscale={upscale} wording={wording} model={model} mode={mode} badge={badge} votes={votes}: "
           f"hit {hits}/{len(results)}  mean_time={sum(r['time'] for r in results)/len(results):.2f}s")
     return results
 
@@ -71,8 +71,11 @@ if __name__ == "__main__":
     ap.add_argument("--model", default="qwen3-vl-30b")
     ap.add_argument("--max-side", type=int, default=24)
     ap.add_argument("--out", default=None, help="write JSON results to this file")
+    ap.add_argument("--mode", choices=["cells", "overlay"], default="cells")
+    ap.add_argument("--badge", choices=["corner", "center"], default="corner")
+    ap.add_argument("--votes", type=int, default=1)
     ap.add_argument("-v", action="store_true")
     a = ap.parse_args()
-    res = run(grid=a.grid, upscale=a.upscale, wording=a.wording, model=a.model, max_side=a.max_side, verbose=a.v)
+    res = run(grid=a.grid, upscale=a.upscale, wording=a.wording, model=a.model, max_side=a.max_side, verbose=a.v, mode=a.mode, badge=a.badge, votes=a.votes)
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)

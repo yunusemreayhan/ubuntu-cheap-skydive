@@ -30,7 +30,7 @@ def _font(px):
         return ImageFont.load_default()
 
 
-def render_region(img, region, grid, pad_frac=0.15, label_font_px=22):
+def render_region(img, region, grid, pad_frac=0.15, label_font_px=22, badge="corner"):
     """Return an RGBA crop showing the search `region` bright + grid lines + cell numbers,
     with a dimmed context pad around it. Also returns crop box (cx0, cy0, cx1, cy1)."""
     W, H = img.size
@@ -77,8 +77,12 @@ def render_region(img, region, grid, pad_frac=0.15, label_font_px=22):
             tb = d.textbbox((0, 0), txt, font=font)
             tw, th = tb[2] - tb[0], tb[3] - tb[1]
             pad_b = max(2, fpx // 6)
-            bx = cell_x0 + bw + pad_b
-            by = cell_y0 + bw + pad_b
+            if badge == "center":
+                bx = cell_x0 + cwid / 2 - tw / 2 - pad_b
+                by = cell_y0 + chei / 2 - th / 2 - pad_b
+            else:
+                bx = cell_x0 + bw + pad_b
+                by = cell_y0 + bw + pad_b
             d.rounded_rectangle((bx, by, bx + tw + 2 * pad_b, by + th + 2 * pad_b),
                                 radius=max(2, fpx // 3), fill=(255, 235, 0, 235))
             d.text((bx + pad_b - tb[0], by + pad_b - tb[1]), txt, font=font, fill=(0, 0, 0, 255))
@@ -188,7 +192,7 @@ def _fit(im, long_side):
 
 def locate(img, target, grid=2, model=MODEL, max_side_stop=24, max_steps=14,
            with_context=False, pad_frac=0.15, trace_dir=None, verbose=True, retries=1,
-           mode="cells", upscale=None, wording="element"):
+           mode="cells", upscale=None, wording="element", badge="corner", votes=1, vote_temp=0.3):
     """Find target on img. Returns dict with point, trace, timing, usage.
 
     mode="cells": each grid cell crop is sent as its own image (no overlay reading).
@@ -215,25 +219,52 @@ def locate(img, target, grid=2, model=MODEL, max_side_stop=24, max_steps=14,
                 for i, im in enumerate(images, 1):
                     im.save(os.path.join(trace_dir, f"step{step:02d}_cell{i}.png"))
         else:
-            crop, crop_box = render_region(img, region, grid, pad_frac=pad_frac)
+            crop, crop_box = render_region(img, region, grid, pad_frac=pad_frac, badge=badge)
+            if upscale:
+                crop = _fit(crop, upscale)
             prompt = build_prompt(target, grid, with_context, region, (W, H))
             images = ([render_context(img, region)] if with_context else []) + [crop]
             if trace_dir:
                 os.makedirs(trace_dir, exist_ok=True)
                 crop.save(os.path.join(trace_dir, f"step{step:02d}.png"))
         r = None
-        for attempt in range(retries + 1):
-            r = evren.vlm(model, prompt, images, max_tokens=8, temperature=0.0)
-            calls += 1
-            u = r.get("usage", {})
-            tokens["prompt"] += u.get("prompt_tokens", 0)
-            tokens["completion"] += u.get("completion_tokens", 0)
-            answer = parse_choice(r["text"], grid)
-            if mode == "cells" and answer == 0:
-                answer = None  # no "not visible" option in cells mode; ask again
-            if answer is not None:
-                break
-            prompt += f"\nInvalid reply {r['text']!r}. Reply with a single number 1-{grid * grid}."
+        if votes > 1 and mode == "cells":
+            # self-consistency: sample `votes` times, plurality wins; ties broken by another sample
+            tally = {}
+            lat = 0.0
+            for v in range(votes):
+                rv = evren.vlm(model, prompt, images, max_tokens=8, temperature=vote_temp)
+                calls += 1
+                u = rv.get("usage", {})
+                tokens["prompt"] += u.get("prompt_tokens", 0)
+                tokens["completion"] += u.get("completion_tokens", 0)
+                lat += rv["latency"]
+                av = parse_choice(rv["text"], grid)
+                if av and av != 0:
+                    tally[av] = tally.get(av, 0) + 1
+            r = rv
+            r = {"text": f"{rv['text']} votes={tally}", "latency": lat / max(1, votes)}
+            if tally:
+                ranked = sorted(tally.items(), key=lambda kv: -kv[1])
+                if len(ranked) == 1 or ranked[0][1] > ranked[1][1]:
+                    answer = ranked[0][0]
+                else:
+                    break  # unresolved tie -> no valid answer
+            else:
+                answer = None
+        else:
+            for attempt in range(retries + 1):
+                r = evren.vlm(model, prompt, images, max_tokens=8, temperature=0.0)
+                calls += 1
+                u = r.get("usage", {})
+                tokens["prompt"] += u.get("prompt_tokens", 0)
+                tokens["completion"] += u.get("completion_tokens", 0)
+                answer = parse_choice(r["text"], grid)
+                if mode == "cells" and answer == 0:
+                    answer = None  # no "not visible" option in cells mode; ask again
+                if answer is not None:
+                    break
+                prompt += f"\nInvalid reply {r['text']!r}. Reply with a single number 1-{grid * grid}."
         if verbose:
             print(f"  step {step}: region={region} size={region[2]-region[0]}x{region[3]-region[1]} "
                   f"reply={r['text']!r} -> {answer} ({r['latency']:.2f}s)")
