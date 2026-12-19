@@ -545,17 +545,42 @@ impl App {
         if self.selected_state().lock().unwrap().running {
             return;
         }
-        self.input.clear();
-        // Reuse an empty conversation, otherwise start a new thread.
-        let reuse = {
+        // Continue the selected thread when it already has content
+        // (multi-turn conversation); an empty/new chat starts fresh.
+        // Use "+ New" for a fresh topic.
+        let (continuing, continue_context) = {
             let st = self.selected_state();
             let s = st.lock().unwrap();
-            s.lines.is_empty()
+            if s.goal.is_empty() && s.lines.is_empty() {
+                (false, String::new())
+            } else {
+                let mut ctx = String::new();
+                for l in &s.lines {
+                    match l.kind {
+                        LineKind::Goal => {
+                            ctx.push_str("User: ");
+                            ctx.push_str(l.text.strip_prefix("GOAL: ").unwrap_or(&l.text));
+                            ctx.push('\n');
+                        }
+                        LineKind::Done => {
+                            ctx.push_str("Assistant: ");
+                            ctx.push_str(l.text.strip_prefix("DONE: ").unwrap_or(&l.text));
+                            ctx.push('\n');
+                        }
+                        LineKind::Blocked => {
+                            ctx.push_str("Assistant (blocked report): ");
+                            ctx.push_str(l.text.strip_prefix("BLOCKED: ").unwrap_or(&l.text));
+                            ctx.push('\n');
+                        }
+                        _ => {}
+                    }
+                }
+                let total = ctx.chars().count();
+                let ctx = if total > 6000 { ctx.chars().skip(total - 6000).collect() } else { ctx };
+                (true, ctx)
+            }
         };
-        if !reuse {
-            self.conversations.push(Conversation { state: Arc::new(Mutex::new(AgentState::default())), session_path: None });
-            self.selected = self.conversations.len() - 1;
-        }
+        self.input.clear();
         let state = self.selected_state();
         let cfg = AgentConfig {
             api_key: self.api_key.trim().to_string(),
@@ -567,12 +592,8 @@ impl App {
             overlap: self.settings.overlap,
             upscale: self.settings.upscale,
             source: "gui".into(),
-            minimize_on_start: {
-                let ctx = ctx.clone();
-                Some(Arc::new(move || {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }))
-            },
+            append_to_existing: continuing,
+            continue_context,
             focus_on_done: {
                 let ctx = ctx.clone();
                 Some(Arc::new(move || {
@@ -1498,12 +1519,12 @@ impl eframe::App for App {
                     self.toggle_mic(ctx);
                 }
                 let edit = egui::TextEdit::multiline(&mut self.input)
-                    .hint_text("Message…  e.g. open Teams and say hi to Yunus Ayhan  (Enter = new line, Ctrl+Enter = send)")
+                    .hint_text("Message…  e.g. open Teams and say hi to Yunus Ayhan  (Enter = send, Shift+Enter = new line)")
                     .desired_rows(2)
                     .desired_width(ui.available_width() - 90.0);
                 let resp = ui.add(edit);
-                let send_combo = resp.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
-                if ui.add_enabled(!snapshot.running, egui::Button::new("Send")).clicked() || send_combo {
+                let enter_send = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                if ui.add_enabled(!snapshot.running, egui::Button::new("Send")).clicked() || enter_send {
                     self.send_prompt(ctx);
                     resp.request_focus();
                 }
@@ -1523,104 +1544,166 @@ impl eframe::App for App {
                         ui.label("Type a request below (or dictate it). While it works, the background steps are shown between your message and the answer.");
                     });
                 }
-                if !snapshot.goal.is_empty() {
-                    ui.add_space(6.0);
-                    bubble(ui, &snapshot.goal, egui::Color32::from_rgb(37, 99, 235), egui::Color32::WHITE, true);
-                }
-                // --- activity (plan, thoughts, tools) ---
-                if !snapshot.lines.is_empty() {
-                    let thoughts: Vec<&str> = snapshot.lines.iter().filter(|l| l.kind == LineKind::Brain).map(|l| l.text.as_str()).collect();
-                    let errors: Vec<&str> = snapshot.lines.iter().filter(|l| l.kind == LineKind::Error).map(|l| l.text.as_str()).collect();
-                    let done_text: Vec<&str> = snapshot.lines.iter().filter(|l| l.kind == LineKind::Done).map(|l| l.text.as_str()).collect();
-                    let sum_tools: f64 = snapshot.tools.iter().map(|t| t.duration).sum();
-                    let brain_secs = display_brain_secs(&snapshot);
-                    let took_txt = if snapshot.elapsed_secs > 0.0 {
-                        if brain_secs > 0.0 {
-                            format!("{} (tools {:.1}s + brain {:.1}s)", fmt_dur(snapshot.elapsed_secs), sum_tools, brain_secs)
-                        } else {
-                            fmt_dur(snapshot.elapsed_secs)
-                        }
+                // --- conversation turns (continuation appends new turns) ---
+                let mut segs: Vec<(String, Vec<usize>)> = Vec::new();
+                for (idx, l) in snapshot.lines.iter().enumerate() {
+                    if l.kind == LineKind::Goal {
+                        segs.push((l.text.strip_prefix("GOAL: ").unwrap_or(&l.text).to_string(), vec![idx]));
+                    } else if let Some(last) = segs.last_mut() {
+                        last.1.push(idx);
                     } else {
-                        "…".to_string()
+                        segs.push((String::new(), vec![idx]));
+                    }
+                }
+                if segs.is_empty() && !snapshot.goal.is_empty() {
+                    segs.push((snapshot.goal.clone(), Vec::new()));
+                }
+                let nsegs = segs.len();
+                for (seg_i, (seg_goal, seg_idx)) in segs.iter().enumerate() {
+                    let seg_lines: Vec<&agent::AgentLine> = seg_idx.iter().map(|&i| &snapshot.lines[i]).collect();
+                    let seg_tools: Vec<&ToolEvent> = snapshot.tools.iter().filter(|t| {
+                        let tt = if t.turn == 0 { 0 } else { (t.turn - 1) as usize };
+                        tt == seg_i
+                    }).collect();
+                    let seg_running = snapshot.running && seg_i + 1 == nsegs;
+                    // Records normally align 1:1 with segments; for transitional
+                    // sessions missing early records, align to the LAST segments.
+                    let turn_offset = nsegs.saturating_sub(snapshot.turns.len());
+                    let turn_rec = if seg_i >= turn_offset { snapshot.turns.get(seg_i - turn_offset) } else { None };
+                    let (seg_tok_in, seg_tok_out, seg_cr) = if let Some(tr) = turn_rec {
+                        (tr.prompt_tokens, tr.completion_tokens, tr.credits)
+                    } else if nsegs == 1 {
+                        (snapshot.prompt_tokens, snapshot.completion_tokens, snapshot.credits)
+                    } else {
+                        // Transitional session: residual totals not in any record.
+                        let sum_in: u64 = snapshot.turns.iter().map(|tr| tr.prompt_tokens).sum();
+                        let sum_out: u64 = snapshot.turns.iter().map(|tr| tr.completion_tokens).sum();
+                        let sum_cr: f64 = snapshot.turns.iter().map(|tr| tr.credits).sum();
+                        (snapshot.prompt_tokens.saturating_sub(sum_in), snapshot.completion_tokens.saturating_sub(sum_out), snapshot.credits - sum_cr)
                     };
-                    let header = format!(
-                        "⚙ Background actions — {} tools · {} thoughts · {} in / {} out tokens · {:.4} CR · took {}{}",
-                        snapshot.tools.len(),
-                        thoughts.len(),
-                        snapshot.prompt_tokens,
-                        snapshot.completion_tokens,
-                        snapshot.credits,
-                        took_txt,
-                        if snapshot.running { format!(" · working step {}", snapshot.step) } else if !done_text.is_empty() { " · finished".into() } else if snapshot.status.contains("blocked") { " · blocked".into() } else { " · stopped".into() }
-                    );
-                    let mut head = egui::CollapsingHeader::new(egui::RichText::new(header).size(12.5));
-                    head = head.id_salt(("activity", self.selected));
-                    if snapshot.running {
-                        head = head.open(Some(true));
-                    }
-                    head.show(ui, |ui| {
-                        if snapshot.running {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(&snapshot.status);
-                            });
-                        }
-                        if !thoughts.is_empty() {
-                            egui::CollapsingHeader::new(format!("Thoughts ({}) — not part of the conversation", thoughts.len()))
-                                .id_salt(("thoughts", self.selected))
-                                .show(ui, |ui| {
-                                    for t in &thoughts {
-                                        let r = ui.add(egui::Label::new(egui::RichText::new(*t).color(line_color(LineKind::Brain)).size(12.0)).wrap().selectable(true));
-                                        add_copy_menu(&r, t);
-                                    }
-                                });
-                        }
-                        ui.add_space(2.0);
-                        for t in snapshot.tools.iter() {
-                            // ASCII status tags: the default egui font lacks ⏳/✓/✗ glyphs.
-                            let status = if t.in_progress { "running" } else if t.ok { "ok" } else { "failed" };
-                            let short_args: String = if t.args.chars().count() > 70 { format!("{}…", t.args.chars().take(70).collect::<String>()) } else { t.args.clone() };
-                            let hdr = format!(
-                                "#{} [{}] {}({}) · {} · {:.1}s{}",
-                                t.id, status, t.name, short_args, t.agent, t.duration,
-                                if t.eyes.is_empty() { String::new() } else { format!(" · {} eyes steps", t.eyes.len()) }
-                            );
-                            egui::CollapsingHeader::new(egui::RichText::new(hdr).monospace().size(12.0))
-                                .id_salt(("tool", self.selected, t.id))
-                                .show(ui, |ui| {
-                                    render_tool_details(ui, t);
-                                });
-                        }
-                        for e in &errors {
-                            ui.colored_label(line_color(LineKind::Error), *e);
-                        }
-                    });
-                }
-                // --- final assistant answer bubble ---
-                for l in snapshot.lines.iter().filter(|l| l.kind == LineKind::Done) {
-                    let txt = l.text.strip_prefix("DONE: ").unwrap_or(&l.text);
-                    bubble(ui, txt, egui::Color32::from_rgb(40, 44, 52), egui::Color32::from_gray(235), false);
-                }
-                for l in snapshot.lines.iter().filter(|l| l.kind == LineKind::Blocked) {
-                    let txt = l.text.strip_prefix("BLOCKED: ").unwrap_or(&l.text);
-                    let full = format!("Task could not be completed — report:\n{}", txt);
-                    bubble(ui, &full, egui::Color32::from_rgb(90, 52, 24), egui::Color32::from_rgb(255, 210, 160), false);
-                }
-                if !snapshot.lines.is_empty() && snapshot.elapsed_secs > 0.0 {
-                    let sum_tools: f64 = snapshot.tools.iter().map(|t| t.duration).sum();
-                    let brain_secs = display_brain_secs(&snapshot);
-                    if brain_secs > 0.0 {
-                        ui.small(format!(
-                            "took {} · {} tools ({:.1}s) · brain {:.1}s · {} in / {} out tokens · {:.4} CR",
-                            fmt_dur(snapshot.elapsed_secs), snapshot.tools.len(), sum_tools, brain_secs, snapshot.prompt_tokens, snapshot.completion_tokens, snapshot.credits
-                        ));
+                    let seg_elapsed = if let Some(tr) = turn_rec {
+                        tr.elapsed_secs
+                    } else if nsegs == 1 {
+                        snapshot.elapsed_secs
                     } else {
-                        ui.small(format!(
-                            "took {} · {} tools · {} in / {} out tokens · {:.4} CR",
-                            fmt_dur(snapshot.elapsed_secs), snapshot.tools.len(), snapshot.prompt_tokens, snapshot.completion_tokens, snapshot.credits
-                        ));
+                        0.0
+                    };
+                    let seg_brain = if let Some(tr) = turn_rec.filter(|tr| tr.brain_secs > 0.0) {
+                        tr.brain_secs
+                    } else if nsegs == 1 {
+                        display_brain_secs(&snapshot)
+                    } else {
+                        let mut sum = 0.0;
+                        for l in &seg_lines {
+                            if l.kind == LineKind::Brain {
+                                if let Some(rest) = l.text.strip_prefix("brain (") {
+                                    if let Some(end) = rest.find(')') {
+                                        if let Ok(v) = rest[..end].parse::<f64>() {
+                                            sum += v;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        sum
+                    };
+                    let sum_tools: f64 = seg_tools.iter().map(|t| t.duration).sum();
+
+                    if !seg_goal.is_empty() {
+                        ui.add_space(6.0);
+                        bubble(ui, seg_goal, egui::Color32::from_rgb(37, 99, 235), egui::Color32::WHITE, true);
                     }
-                    ui.add_space(4.0);
+                    // --- activity (plan, thoughts, tools) for this turn ---
+                    if !seg_lines.is_empty() || !seg_tools.is_empty() {
+                        let thoughts: Vec<&str> = seg_lines.iter().filter(|l| l.kind == LineKind::Brain).map(|l| l.text.as_str()).collect();
+                        let errors: Vec<&str> = seg_lines.iter().filter(|l| l.kind == LineKind::Error).map(|l| l.text.as_str()).collect();
+                        let done_text: Vec<&str> = seg_lines.iter().filter(|l| l.kind == LineKind::Done).map(|l| l.text.as_str()).collect();
+                        let took_txt = if seg_elapsed > 0.0 {
+                            if seg_brain > 0.0 {
+                                format!("{} (tools {:.1}s + brain {:.1}s)", fmt_dur(seg_elapsed), sum_tools, seg_brain)
+                            } else {
+                                fmt_dur(seg_elapsed)
+                            }
+                        } else {
+                            "…".to_string()
+                        };
+                        let header = format!(
+                            "⚙ Background actions — {} tools · {} thoughts · {} in / {} out tokens · {:.4} CR · took {}{}",
+                            seg_tools.len(),
+                            thoughts.len(),
+                            seg_tok_in,
+                            seg_tok_out,
+                            seg_cr,
+                            took_txt,
+                            if seg_running { format!(" · working step {}", snapshot.step) } else if !done_text.is_empty() { " · finished".into() } else if snapshot.status.contains("blocked") && seg_i + 1 == nsegs { " · blocked".into() } else if seg_running { " · working".into() } else { " · stopped".into() }
+                        );
+                        let mut head = egui::CollapsingHeader::new(egui::RichText::new(header).size(12.5));
+                        head = head.id_salt(("activity", self.selected, seg_i));
+                        if seg_running {
+                            head = head.open(Some(true));
+                        }
+                        head.show(ui, |ui| {
+                            if seg_running {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(&snapshot.status);
+                                });
+                            }
+                            if !thoughts.is_empty() {
+                                egui::CollapsingHeader::new(format!("Thoughts ({}) — not part of the conversation", thoughts.len()))
+                                    .id_salt(("thoughts", self.selected, seg_i))
+                                    .show(ui, |ui| {
+                                        for t in &thoughts {
+                                            let r = ui.add(egui::Label::new(egui::RichText::new(*t).color(line_color(LineKind::Brain)).size(12.0)).wrap().selectable(true));
+                                            add_copy_menu(&r, t);
+                                        }
+                                    });
+                            }
+                            ui.add_space(2.0);
+                            for t in seg_tools.iter() {
+                                // ASCII status tags: the default egui font lacks ⏳/✓/✗ glyphs.
+                                let status = if t.in_progress { "running" } else if t.ok { "ok" } else { "failed" };
+                                let short_args: String = if t.args.chars().count() > 70 { format!("{}…", t.args.chars().take(70).collect::<String>()) } else { t.args.clone() };
+                                let hdr = format!(
+                                    "#{} [{}] {}({}) · {} · {:.1}s{}",
+                                    t.id, status, t.name, short_args, t.agent, t.duration,
+                                    if t.eyes.is_empty() { String::new() } else { format!(" · {} eyes steps", t.eyes.len()) }
+                                );
+                                egui::CollapsingHeader::new(egui::RichText::new(hdr).monospace().size(12.0))
+                                    .id_salt(("tool", self.selected, seg_i, t.id))
+                                    .show(ui, |ui| {
+                                        render_tool_details(ui, *t);
+                                    });
+                            }
+                            for e in &errors {
+                                ui.colored_label(line_color(LineKind::Error), *e);
+                            }
+                        });
+                    }
+                    // --- final assistant answer bubble(s) for this turn ---
+                    for l in seg_lines.iter().filter(|l| l.kind == LineKind::Done) {
+                        let txt = l.text.strip_prefix("DONE: ").unwrap_or(&l.text);
+                        bubble(ui, txt, egui::Color32::from_rgb(40, 44, 52), egui::Color32::from_gray(235), false);
+                    }
+                    for l in seg_lines.iter().filter(|l| l.kind == LineKind::Blocked) {
+                        let txt = l.text.strip_prefix("BLOCKED: ").unwrap_or(&l.text);
+                        let full = format!("Task could not be completed — report:\n{}", txt);
+                        bubble(ui, &full, egui::Color32::from_rgb(90, 52, 24), egui::Color32::from_rgb(255, 210, 160), false);
+                    }
+                    if seg_elapsed > 0.0 {
+                        if seg_brain > 0.0 {
+                            ui.small(format!(
+                                "took {} · {} tools ({:.1}s) · brain {:.1}s · {} in / {} out tokens · {:.4} CR",
+                                fmt_dur(seg_elapsed), seg_tools.len(), sum_tools, seg_brain, seg_tok_in, seg_tok_out, seg_cr
+                            ));
+                        } else {
+                            ui.small(format!(
+                                "took {} · {} tools · {} in / {} out tokens · {:.4} CR",
+                                fmt_dur(seg_elapsed), seg_tools.len(), seg_tok_in, seg_tok_out, seg_cr
+                            ));
+                        }
+                        ui.add_space(4.0);
+                    }
                 }
                 ui.add_space(8.0);
             });

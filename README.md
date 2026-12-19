@@ -217,12 +217,16 @@ Tools are now generic, high-level actions (the brain no longer sees coordinates 
 Old names are still accepted as aliases.
 
 `app/src/main.rs` is now a chat (SMS-like) window:
-- Left: Chats list (one conversation per prompt; saved in `app/sessions/`).
+- Left: Chats list (one thread per conversation; sending a prompt in an existing
+  thread continues it as a new turn with the previous turns as context for the
+  planner/brain, "+ New" starts a fresh topic; saved in the XDG sessions dir).
 - Centre: user prompt bubble on the right; "⚙ Background actions — N tools · M thoughts" collapsible
   showing plan/thoughts/tool calls (each tool expands to everything the eyes model did, the screenshot
   sent to the VLM, and the result); the final answer bubble from `done(summary=...)` on the left.
   While running the activity block is auto-opened with a spinner + current status line.
-- Bottom: message input + **Dictate** button (records 16 kHz wav with arecord, transcribes via
+- Bottom: message input (Enter = send, Shift+Enter = new line) + **Dictate** button.
+  While a run is going the window stays visible so you can watch the background
+  actions live; it refocuses itself when the run finishes. (records 16 kHz wav with arecord, transcribes via
   `POST /v1/audio/transcriptions` with the dictation model, puts text into the input) + Send.
 - Settings window: gateway base URL, reload models from `GET /v1/models`, pickers for the
   Conversation (tool-capable) model, Vision (VLM) model, Dictation (ASR) model, plus locate knobs.

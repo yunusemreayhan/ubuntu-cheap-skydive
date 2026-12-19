@@ -36,6 +36,11 @@ pub struct AgentConfig {
     /// GUI mode: called when the run finishes — un-minimize + focus our
     /// window so the user sees the result immediately.
     pub focus_on_done: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Continue the existing conversation state (append a turn instead of
+    /// resetting lines/tools/tokens). Used by the GUI thread view.
+    pub append_to_existing: bool,
+    /// Previous turns rendered as text, fed to planner + brain as context.
+    pub continue_context: String,
 }
 
 impl Default for AgentConfig {
@@ -54,6 +59,8 @@ impl Default for AgentConfig {
             source: "gui".into(),
             minimize_on_start: None,
             focus_on_done: None,
+            append_to_existing: false,
+            continue_context: String::new(),
         }
     }
 }
@@ -81,6 +88,8 @@ pub struct AgentLine {
 pub struct ToolEvent {
     pub id: u32,
     pub step: u32,
+    #[serde(default)]
+    pub turn: u32,
     pub name: String,
     pub args: String,
     pub agent: String,
@@ -97,6 +106,23 @@ pub struct ToolEvent {
     pub tokens_out: u64,
     #[serde(default)]
     pub credits: f64,
+}
+
+/// Per-turn record inside a (possibly multi-turn) conversation.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct TurnRecord {
+    pub goal: String,
+    pub started: String,
+    #[serde(default)]
+    pub elapsed_secs: f64,
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub credits: f64,
+    #[serde(default)]
+    pub brain_secs: f64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -121,6 +147,12 @@ pub struct AgentState {
     /// so tools_secs + brain_secs ~= elapsed_secs). 0 = old session.
     #[serde(default)]
     pub brain_secs: f64,
+    /// Current turn number (1-based) when continuing a conversation.
+    #[serde(default)]
+    pub turn: u32,
+    /// Per-turn stats/goals for multi-turn rendering (appended on continuation).
+    #[serde(default)]
+    pub turns: Vec<TurnRecord>,
     #[serde(default)]
     pub source: String,
     #[serde(default)]
@@ -572,29 +604,63 @@ pub fn spawn_agent(
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let run_t0 = std::time::Instant::now();
+        let mut base_tokens = (0u64, 0u64, 0.0f64);
+        let mut base_brain = 0.0f64;
         {
             let mut s = state.lock().unwrap();
+            let appending = cfg.append_to_existing && !s.goal.is_empty();
+            let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let (ty, tmo, td, th, tmi, tse) = epoch_to_utc(now_secs);
+            let turn_started = format!("{ty:04}{tmo:02}{td:02}_{th:02}{tmi:02}{tse:02}");
+            if appending {
+                // Continue this thread: keep goal/lines/tools/token totals and
+                // the original started stamp (session file identity).
+                base_tokens = (s.prompt_tokens, s.completion_tokens, s.credits);
+                base_brain = s.brain_secs;
+                if s.turns.is_empty() {
+                    // Legacy session from before per-turn records: synthesize
+                    // the first turn's record from the current totals so the
+                    // records align 1:1 with the Goal-line segments.
+                    let legacy = TurnRecord {
+                        goal: s.goal.clone(),
+                        started: s.started.clone(),
+                        elapsed_secs: s.elapsed_secs,
+                        prompt_tokens: base_tokens.0,
+                        completion_tokens: base_tokens.1,
+                        credits: base_tokens.2,
+                        brain_secs: base_brain,
+                    };
+                    s.turns.push(legacy);
+                }
+                s.turn = s.turns.len() as u32 + 1;
+            } else {
+                s.goal = goal.clone();
+                s.lines.clear();
+                s.tools.clear();
+                s.turns.clear();
+                s.prompt_tokens = 0;
+                s.completion_tokens = 0;
+                s.credits = 0.0;
+                s.elapsed_secs = 0.0;
+                s.brain_secs = 0.0;
+                s.turn = 1;
+                s.started_epoch = now_secs;
+                s.started = turn_started.clone();
+            }
             s.running = true;
             s.stop = false;
-            s.goal = goal.clone();
-            s.lines.clear();
-            s.tools.clear();
             s.step = 0;
             s.latest_point = None;
             s.latest_screenshot = None;
-            s.prompt_tokens = 0;
-            s.completion_tokens = 0;
-            s.credits = 0.0;
-            s.elapsed_secs = 0.0;
-            s.brain_secs = 0.0;
             s.source = if cfg.source.is_empty() { "gui".into() } else { cfg.source.clone() };
             s.status = "starting agent...".into();
             s.brain_model = cfg.brain_model.clone();
             s.eye_model = cfg.eye_model.clone();
-            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            s.started_epoch = secs;
-            let (y, mo, d, h, mi, se) = epoch_to_utc(secs);
-            s.started = format!("{y:04}{mo:02}{d:02}_{h:02}{mi:02}{se:02}");
+            s.turns.push(TurnRecord {
+                goal: goal.clone(),
+                started: turn_started,
+                ..Default::default()
+            });
         }
         repaint();
         log(&state, &repaint, LineKind::Goal, format!("GOAL: {goal}"));
@@ -604,8 +670,12 @@ pub fn spawn_agent(
             repaint();
             return;
         }
-        // Keep our own window out of screenshots while the agent runs.
-        let _ = input::minimize_app();
+        // Keep our own window out of screenshots while the agent runs —
+        // except in GUI mode, where the user watches progress live in the
+        // window itself (focus_on_done raises it again when finished).
+        if cfg.source != "gui" {
+            let _ = input::minimize_app();
+        }
         if let Some(f) = &cfg.minimize_on_start {
             f();
         }
@@ -617,9 +687,11 @@ pub fn spawn_agent(
             let init_id = {
                 let mut s = state.lock().unwrap();
                 let id = s.tools.len() as u32 + 1;
+                let cur_turn = s.turn;
                 s.tools.push(ToolEvent {
                     id,
                     step: 0,
+                    turn: cur_turn,
                     name: "auto_observe".into(),
                     args: "{}".into(),
                     agent: format!("framework → eyes({})", cfg.eye_model),
@@ -659,6 +731,12 @@ pub fn spawn_agent(
             log(&state, &repaint, LineKind::ToolResult, format!("<- initial observation ready ({:.1}s)", dur));
         }
 
+        let prev_ctx = if cfg.continue_context.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n\nPREVIOUS CONVERSATION IN THIS THREAD (context; the new goal may refer back to it):\n{}\n", cfg.continue_context.trim())
+        };
+
         // Phase 0: the controller (a second brainstorm pass) writes a short plan for the executor.
         let mut plan = String::new();
         {
@@ -668,7 +746,7 @@ pub fn spawn_agent(
                 "temperature": 0.0,
                 "messages": [
                     {"role": "system", "content": "You are the planning controller of a desktop automation agent on Ubuntu GNOME. Do not call tools. Given a goal, write a short numbered plan (3-7 concrete steps) for an operator that can call: see(what?) (vision description / OCR text), click(target) (finds + clicks an element by visual description), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), done(summary). Mention the exact sequence of tools: e.g. open('https://news.ycombinator.com'), wait 5, see(what='top posts'), done(summary). Be concise, no explanation."},
-                    {"role": "user", "content": format!("Goal: {goal}")}
+                    {"role": "user", "content": format!("Goal: {goal}{prev_ctx}")}
                 ]
             });
             let url = format!("{}/chat/completions", cfg.base_url);
@@ -703,7 +781,7 @@ pub fn spawn_agent(
         let tools = tool_schemas();
         let mut messages: Vec<Value> = vec![
             json!({"role": "system", "content": system_prompt(&cfg)}),
-            json!({"role": "user", "content": format!("Goal: {goal}\n\nAUTOMATIC INITIAL OBSERVATION taken just now before your first step:\n{init_obs}\n\nController plan (you may adapt it if the screen shows something else):\n{}", plan)}),
+            json!({"role": "user", "content": format!("Goal: {goal}{prev_ctx}\n\nAUTOMATIC INITIAL OBSERVATION taken just now before your first step:\n{init_obs}\n\nController plan (you may adapt it if the screen shows something else):\n{}", plan)}),
         ];
 
         for step_n in 0..cfg.max_steps {
@@ -771,6 +849,7 @@ pub fn spawn_agent(
                     let mut s = state.lock().unwrap();
                     s.status = format!("step {}: {}({})", step_n + 1, name, args_str);
                     let id = s.tools.len() as u32 + 1;
+                    let cur_turn = s.turn;
                     let agent_label = match name {
                         "locate" => format!("brain({}) → eyes({})", cfg.brain_model, cfg.eye_model),
                         "screenshot" | "read" => format!("brain({}) → eyes({})", cfg.brain_model, cfg.eye_model),
@@ -779,6 +858,7 @@ pub fn spawn_agent(
                     s.tools.push(ToolEvent {
                         id,
                         step: step_n + 1,
+                        turn: cur_turn,
                         name: name.to_string(),
                         args: args_str.to_string(),
                         agent: agent_label,
@@ -850,6 +930,15 @@ pub fn spawn_agent(
             s.stop = false;
             s.status = if s.lines.iter().any(|l| l.kind == LineKind::Blocked) { "blocked — see report".into() } else if s.lines.iter().any(|l| l.kind == LineKind::Done) { "goal done".into() } else { "stopped / max steps".into() };
             s.elapsed_secs = run_t0.elapsed().as_secs_f64();
+            let (fin_elapsed, fin_pt, fin_ct, fin_cr, fin_brain) =
+                (s.elapsed_secs, s.prompt_tokens, s.completion_tokens, s.credits, s.brain_secs);
+            if let Some(tr) = s.turns.last_mut() {
+                tr.elapsed_secs = fin_elapsed;
+                tr.prompt_tokens = fin_pt.saturating_sub(base_tokens.0);
+                tr.completion_tokens = fin_ct.saturating_sub(base_tokens.1);
+                tr.credits = fin_cr - base_tokens.2;
+                tr.brain_secs = fin_brain - base_brain;
+            }
             let _ = save_session(&s);
         }
         repaint();
