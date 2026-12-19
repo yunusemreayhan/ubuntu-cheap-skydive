@@ -230,9 +230,10 @@ Muse Glimmer 1.5, Cyberpunk 2077 on M5 Max, Gemini Helium, Ask HN: open models).
 
 ## Smart tools: automatic initial observation + OS window awareness
 
-- At the start of every agent run the framework takes a screenshot + OS window list and the
-  eyes model's description automatically ("auto_observe" tool event #1) and feeds it into the
-  first user message — the brain does not need to ask for a first screenshot.
+- At the start of every agent run the framework takes an AT-SPI `ui_state` dump + OS window list
+  automatically ("auto_observe" tool event #1) and feeds it into the first user message; a
+  screenshot eyes-description is taken only as fallback when the tree is insufficient (e.g. Blender
+  exposes no AT-SPI tree, or a browser profile launched without the accessibility flag).
 - Every `screenshot` result now includes `wmctrl -lxG` data: OS line, every X window's
   class / title / geometry / desktop / [ACTIVE] marker.
 - New tools: `list_windows()` and `focus_window(query)` (matches title or class substring, activates it).
