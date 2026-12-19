@@ -1,0 +1,893 @@
+//! Generic desktop agent: a tool-calling "brain" (deepseek-v4.1-flash) drives primitive tools
+//! (screenshot+describe, locate, click, type, key, launch, wait, scroll, done).
+//! Vision work is done by a small VLM "eyes" model (qwen3-vl-30b) via the suite of tools.
+//! This module is the Rust port of the kiro/skydive-freeform experiment.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::input;
+use crate::locate::{self, LocateConfig};
+use crate::paths;
+use crate::shot;
+
+#[derive(Clone)]
+pub struct AgentConfig {
+    pub api_key: String,
+    pub base_url: String,
+    pub brain_model: String,
+    pub eye_model: String,
+    pub switch_side: u32,
+    pub max_side: u32,
+    pub overlap: f32,
+    pub upscale: u32,
+    pub shots_dir: PathBuf,
+    pub max_steps: u32,
+    /// "gui" or "cli" — recorded in the session so history can badge CLI runs.
+    pub source: String,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            base_url: "https://evren-llmapi.ssyz.org.tr/v1".into(),
+            brain_model: "deepseek-v4.1-flash".into(),
+            eye_model: "qwen3-vl-30b".into(),
+            switch_side: 250,
+            max_side: 100,
+            overlap: 0.25,
+            upscale: 1024,
+            shots_dir: paths::shots_dir(),
+            max_steps: 50,
+            source: "gui".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LineKind {
+    Goal,
+    Brain,
+    ToolCall,
+    ToolResult,
+    Eyes,
+    Error,
+    Done,
+    Blocked,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AgentLine {
+    pub kind: LineKind,
+    pub text: String,
+}
+
+/// One tool invocation by the brain (with what the eyes model did for it).
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct ToolEvent {
+    pub id: u32,
+    pub step: u32,
+    pub name: String,
+    pub args: String,
+    pub agent: String,
+    pub eyes: Vec<String>,
+    pub screenshot: Option<PathBuf>,
+    pub result: String,
+    pub duration: f64,
+    pub ok: bool,
+    pub in_progress: bool,
+    pub done: bool,
+    #[serde(default)]
+    pub tokens_in: u64,
+    #[serde(default)]
+    pub tokens_out: u64,
+    #[serde(default)]
+    pub credits: f64,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct AgentState {
+    pub running: bool,
+    #[serde(skip)]
+    pub stop: bool,
+    pub goal: String,
+    pub lines: Vec<AgentLine>,
+    pub tools: Vec<ToolEvent>,
+    pub status: String,
+    pub step: u32,
+    pub latest_screenshot: Option<PathBuf>,
+    pub latest_point: Option<(u32, u32)>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub credits: f64,
+    #[serde(default)]
+    pub elapsed_secs: f64,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub started_epoch: u64,
+    pub started: String,
+    pub brain_model: String,
+    pub eye_model: String,
+}
+
+impl AgentState {
+    fn push(&mut self, kind: LineKind, text: impl Into<String>) {
+        let text = text.into();
+        if kind == LineKind::Eyes {
+            if let Some(t) = self.tools.last_mut() {
+                if t.in_progress {
+                    t.eyes.push(text.clone());
+                }
+            }
+        }
+        self.lines.push(AgentLine { kind, text });
+        if self.lines.len() > 2000 {
+            let drop = self.lines.len() - 2000;
+            self.lines.drain(0..drop);
+        }
+    }
+
+    pub fn short_goal(&self) -> String {
+        let g = self.goal.trim().replace('\n', " ");
+        if g.chars().count() > 48 {
+            format!("{}…", g.chars().take(48).collect::<String>())
+        } else {
+            g
+        }
+    }
+}
+
+fn tool_schemas() -> Value {
+    json!([
+        {"type": "function", "function": {"name": "see", "description": "Take a screenshot and have the vision model look at it. Without 'what': a short description of what is on screen (windows, focus, dialogs, fields). With 'what': OCR-style extraction of the relevant visible text (titles, list items, article text).", "parameters": {"type": "object", "properties": {"what": {"type": "string", "description": "Optional: what text/content to focus on"}}, "required": []}}},
+        {"type": "function", "function": {"name": "click", "description": "Click a UI element. Pass 'target' as a visual description (e.g. 'the Type a message box at the bottom of the Teams chat') and the controller will screenshot, locate it (eyes model recursive zoom) and click it for you — no coordinates needed in your context. Alternatively pass explicit pixel x,y.", "parameters": {"type": "object", "properties": {"target": {"type": "string", "description": "Visual description of the element to click"}, "x": {"type": "integer"}, "y": {"type": "integer"}, "button": {"type": "integer", "description": "1=left, 2=right, 3=middle (default 1)"}}, "required": []}}},
+        {"type": "function", "function": {"name": "type", "description": "Type the given text at the current keyboard focus.", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}},
+        {"type": "function", "function": {"name": "press", "description": "Press a keyboard key or combo: e.g. 'super', 'Return', 'Escape', 'Tab', 'ctrl+l', 'ctrl+a', 'alt+Tab'.", "parameters": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}}},
+        {"type": "function", "function": {"name": "open", "description": "Open an app by name ('teams', 'edge', 'firefox', 'terminal') or a URL (https://...). Reuses and focuses an existing window of that app when present.", "parameters": {"type": "object", "properties": {"target": {"type": "string", "description": "App name or URL"}}, "required": ["target"]}}},
+        {"type": "function", "function": {"name": "scroll", "description": "Scroll the mouse wheel. ticks > 0 scrolls down, < 0 up. Pass 'target' (visual description of a pane/element) to scroll over it, or x,y pixel coordinates; if omitted it scrolls at the current mouse position.", "parameters": {"type": "object", "properties": {"ticks": {"type": "integer"}, "target": {"type": "string"}, "x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["ticks"]}}},
+        {"type": "function", "function": {"name": "wait", "description": "Wait the given number of seconds (for loading).", "parameters": {"type": "object", "properties": {"seconds": {"type": "number"}}, "required": ["seconds"]}}},
+        {"type": "function", "function": {"name": "windows", "description": "List all open desktop windows (class, title, geometry, which is active). Instant OS call, no vision model.", "parameters": {"type": "object", "properties": {}, "required": []}}},
+        {"type": "function", "function": {"name": "focus", "description": "Bring an existing window to the front by matching part of its title or class.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}},
+        {"type": "function", "function": {"name": "run_python", "description": "Run a short Python snippet with subprocess (python3 -c, 60s timeout, DISPLAY=:0 and YDOTOOL_SOCKET=/tmp/.ydotool_socket set) and return its stdout+stderr. Fallback/workaround tool: e.g. use xdotool/wmctrl/ydotool via python, or compute something. Used when a built-in action does not work as intended.", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "Python source to execute"}}, "required": ["code"]}}},
+        {"type": "function", "function": {"name": "done", "description": "Finish the task successfully and give the final answer to the user (what was done / the requested information). Call ONLY after you verified the result.", "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}}},
+        {"type": "function", "function": {"name": "blocked", "description": "Stop and report that the task could not be completed. Use after ~2-3 failed attempts: say which tool/action did not work as intended, what you tried, any workaround you ran (e.g. a python script), and a note for debugging. Shown to the user as a failure report.", "parameters": {"type": "object", "properties": {"summary": {"type": "string", "description": "What failed, what was tried, workaround/next steps"}}, "required": ["summary"]}}}
+    ])
+}
+
+fn system_prompt(cfg: &AgentConfig) -> String {
+    format!(
+        "You are a desktop automation agent controlling an Ubuntu (GNOME) desktop. You have NO eyes of your own: you act only through the tools below.\n\
+Tools: see, click(target), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), done(summary).\n\
+Rules:\n\
+- The FRAMEWORK ALREADY took an initial screenshot and OS window list at the start: see the automatic initial observation in the first user message — you do not need to call see first if it is enough.\n\
+- `click(target=...)` does everything itself (screenshot -> eyes locate -> click). Do NOT ask for coordinates or call locate separately; just describe the element visually.\n\
+- Every screenshot includes the OS-level window list (class, title, geometry, [ACTIVE]).\n\
+- open(...) and open_url reuse/focus an existing window of that app instead of opening duplicates. windows() / focus(query) exist for explicit control.\n\
+- After each action that changes the screen (click, type, press, open, wait) call see() to verify before acting further.\n\
+- The screen is 1920x1080.\n\
+- Teams is a PWA: open('teams'), wait ~10 s, see. To message: click the 'Chat' icon in the left sidebar, click the 'New chat' compose icon at the top of the chat list, type the name in the focused To: field, wait 3 s, see, click the suggestion (first suggestion is usually the user himself when marked '(You)'), then click the 'Type a message' box, type the text, press('Return').\n\
+- In Teams if the To: field warns the contact info does not look right: click it, press ctrl+a, press BackSpace, type the name again, wait 2 s, then click the first suggestion.\n\
+- For web: open(url), wait 4-5 s, see/read, scroll + see for more. Use see(what='...') when you need actual page text to summarize.\n\
+- VERIFICATION IS MANDATORY: after every action call see() (or windows()) and confirm it actually happened (e.g. message appears in the chat, URL loaded, file/print visible). Never call done() without a screenshot that confirms the result.\n\
+- If an action does not work (nothing changed / same error), do NOT loop forever: try at most 2-3 different approaches (rephrase target, focus window first, different tool). If a built-in tool is not working as intended (e.g. xdotool cannot type into a Wayland window), you may use run_python(code) to run a fallback script (e.g. wmctrl/xdotool/ydotool, or launch an X11 app) and say so.\n\
+- If you still cannot do it: call blocked(summary=...) with a clear report: which tool did not work as intended, what you tried (~attempts count), what workaround you ran (e.g. python script), and a hint for later debugging (e.g. 'needs a Wayland-capable input tool'). Do not call done for failure — use blocked.\n\
+- A planning controller gave you a suggested plan at the start; follow it, adapt if reality differs. Be concise in your reasoning.\n\
+- Finish with done(summary=...) containing the final answer for the user, or blocked(summary=...) if you failed.\n\
+Brain model: {}. Vision model: {}. Max steps: {}.",
+        cfg.brain_model, cfg.eye_model, cfg.max_steps
+    )
+}
+
+fn chat(cfg: &AgentConfig, messages: &mut Vec<Value>, tools: &Value) -> Result<(Value, f64), String> {
+    let body = json!({
+        "model": cfg.brain_model,
+        "max_tokens": 700,
+        "temperature": 0.0,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": "auto"
+    });
+    let url = format!("{}/chat/completions", cfg.base_url);
+    let t0 = std::time::Instant::now();
+    let resp = ureq::post(&url)
+        .set("X-API-Key", &cfg.api_key)
+        .set("Content-Type", "application/json")
+        .timeout(std::time::Duration::from_secs(180))
+        .send_json(body)
+        .map_err(|e| match e {
+            ureq::Error::Status(code, r) => format!("brain HTTP {code}: {}", r.into_string().unwrap_or_default().chars().take(300).collect::<String>()),
+            e => format!("brain request failed: {e}"),
+        })?;
+    let dt = t0.elapsed().as_secs_f64();
+    let v: Value = resp.into_json().map_err(|e| format!("bad brain JSON: {e}"))?;
+    Ok((v, dt))
+}
+
+fn usage_credits(u: &Value) -> f64 {
+    u["evren"]["credits_charged_cr"].as_str().and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0)
+}
+
+fn log(state: &Arc<Mutex<AgentState>>, repaint: &Arc<dyn Fn() + Send + Sync>, kind: LineKind, text: impl Into<String>) {
+    if let Ok(mut s) = state.lock() {
+        s.push(kind, text);
+    }
+    repaint();
+}
+
+/// Take a screenshot for the agent, save it, update GUI state. Returns (image, path).
+fn snap(cfg: &AgentConfig, state: &Arc<Mutex<AgentState>>, repaint: &Arc<dyn Fn() + Send + Sync>, n: u32) -> Result<(image::RgbImage, PathBuf), String> {
+    let helper = shot::helper_path();
+    let path = cfg.shots_dir.join(format!("agent_{n:02}.png"));
+    let img = shot::screenshot(&helper, &path)?;
+    {
+        let mut s = state.lock().unwrap();
+        s.latest_screenshot = Some(path.clone());
+    }
+    repaint();
+    Ok((img, path))
+}
+
+fn exec_tool(
+    name: &str,
+    args: &Value,
+    cfg: &AgentConfig,
+    state: &Arc<Mutex<AgentState>>,
+    repaint: &Arc<dyn Fn() + Send + Sync>,
+    step_n: u32,
+) -> Result<(String, bool), String> {
+    let eye_cfg = LocateConfig {
+        api_key: cfg.api_key.clone(),
+        base_url: cfg.base_url.clone(),
+        model: cfg.eye_model.clone(),
+        upscale: cfg.upscale,
+        switch_side: cfg.switch_side,
+        max_side_stop: cfg.max_side,
+        overlap: cfg.overlap,
+        ..Default::default()
+    };
+    // --- normalize the high-level generic tools into the low-level implementations ---
+    let mut an: Value = args.clone();
+    let mut name_owned = name.to_string();
+    match name {
+        "see" => {
+            let has_what = an.get("what").and_then(|v| v.as_str()).map(|x| !x.trim().is_empty()).unwrap_or(false);
+            name_owned = if has_what { "read".into() } else { "screenshot".into() };
+        }
+        "type" => {
+            name_owned = "type_text".into();
+        }
+        "press" => {
+            if let Some(k) = an.get("key").cloned() {
+                an["name"] = k;
+            }
+            name_owned = "key".into();
+        }
+        "open" => {
+            let t = an.get("target").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let looks_url = t.contains("://") || t.starts_with("www.") || (t.contains('.') && !t.contains(' ') && t.split('.').last().map(|s| s.len() <= 4).unwrap_or(false) && !["teams", "edge", "firefox", "terminal"].contains(&t.to_lowercase().as_str()));
+            if looks_url {
+                an = json!({"url": t, "new_tab": true});
+                name_owned = "open_url".into();
+            } else {
+                an = json!({"name": t.to_lowercase()});
+                name_owned = "open_app".into();
+            }
+        }
+        "click" if an.get("target").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) => {
+            name_owned = "click_target".into();
+        }
+        "scroll" if an.get("target").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) => {
+            name_owned = "scroll_target".into();
+        }
+        "windows" => name_owned = "list_windows".into(),
+        "focus" => name_owned = "focus_window".into(),
+        _ => {}
+    }
+    let args = &an;
+    let name: &str = &name_owned;
+    let result = match name {
+        "click_target" => {
+            let target = args["target"].as_str().ok_or("click: missing target")?.to_string();
+            let (img, _p) = snap(cfg, state, repaint, step_n)?;
+            let mut trace_cb = |line: &str| log(state, repaint, LineKind::Eyes, format!("  {}", line));
+            let res = locate::locate(&img, &target, &eye_cfg, &mut trace_cb)?;
+            {
+                let mut s = state.lock().unwrap();
+                s.latest_point = Some(res.point);
+            }
+            repaint();
+            let b = args["button"].as_u64().unwrap_or(1) as u8;
+            input::click_at(res.point.0, res.point.1, b)?;
+            log(state, repaint, LineKind::Eyes, format!("clicked '{}' at ({}, {}) in {} eyes calls", target, res.point.0, res.point.1, res.calls));
+            (format!("clicked '{}' at ({}, {})", target, res.point.0, res.point.1), false)
+        }
+        "scroll_target" => {
+            let target = args["target"].as_str().ok_or("scroll: missing target")?.to_string();
+            let ticks = args["ticks"].as_i64().unwrap_or(3) as i32;
+            let (img, _p) = snap(cfg, state, repaint, step_n)?;
+            let mut trace_cb = |line: &str| log(state, repaint, LineKind::Eyes, format!("  {}", line));
+            let res = locate::locate(&img, &target, &eye_cfg, &mut trace_cb)?;
+            {
+                let mut s = state.lock().unwrap();
+                s.latest_point = Some(res.point);
+            }
+            repaint();
+            input::move_mouse(res.point.0, res.point.1)?;
+            input::scroll(ticks)?;
+            log(state, repaint, LineKind::Eyes, format!("scrolled {} ticks over '{}' at ({}, {})", ticks, target, res.point.0, res.point.1));
+            (format!("scrolled {ticks} ticks over '{target}' at ({}, {})", res.point.0, res.point.1), false)
+        }
+        "screenshot" => {
+            let (img, _p) = snap(cfg, state, repaint, step_n)?;
+            let (w, h) = img.dimensions();
+            let (desc, dt) = locate::describe(
+                &eye_cfg,
+                &format!(
+                    "This is a {w}x{h} desktop screenshot of Ubuntu GNOME. Describe concisely what is on screen for a blind operator: which application windows are visible (title/name), what is focused, any open dialog/dropdown and every item listed in it, any relevant fields/buttons/labels with rough positions (left sidebar, top bar, centre dialogs), and whether Microsoft Teams is open. Max ~130 words."
+                ),
+                &img,
+                300,
+                1024,
+            )?;
+            log(state, repaint, LineKind::Eyes, format!("eyes description ({:.1}s): {}", dt, desc));
+            let wrep = input::window_report();
+            (format!("SCREENSHOT {w}x{h}\n{wrep}\nVISION DESCRIPTION: {desc}"), false)
+        }
+        "locate" => {
+            let target = args["target"].as_str().ok_or("locate: missing target")?.to_string();
+            let (img, _p) = snap(cfg, state, repaint, step_n)?;
+            let mut trace_cb = |line: &str| log(state, repaint, LineKind::Eyes, format!("  {}", line));
+            let res = locate::locate(&img, &target, &eye_cfg, &mut trace_cb)?;
+            {
+                let mut s = state.lock().unwrap();
+                s.latest_point = Some(res.point);
+            }
+            repaint();
+            log(state, repaint, LineKind::Eyes, format!("eyes located '{}' at ({}, {}) in {} calls", target, res.point.0, res.point.1, res.calls));
+            (format!("FOUND '{}' at pixel ({}, {}) on the {}x{} screen. Use click({}, {}).", target, res.point.0, res.point.1, img.width(), img.height(), res.point.0, res.point.1), false)
+        }
+        "click" => {
+            let x = args["x"].as_u64().ok_or("click: missing x")? as u32;
+            let y = args["y"].as_u64().ok_or("click: missing y")? as u32;
+            let b = args["button"].as_u64().unwrap_or(1) as u8;
+            input::click_at(x, y, b)?;
+            {
+                let mut s = state.lock().unwrap();
+                s.latest_point = Some((x, y));
+            }
+            (format!("clicked at ({x},{y}) button {b}"), false)
+        }
+        "type_text" => {
+            let text = args["text"].as_str().ok_or("type_text: missing text")?;
+            input::type_text(text)?;
+            (format!("typed {text:?}"), false)
+        }
+        "key" => {
+            let k = args["name"].as_str().or_else(|| args["value"].as_str()).ok_or("key: missing name")?;
+            input::key(k)?;
+            (format!("pressed key {k}"), false)
+        }
+        "open_app" => {
+            let n = args["name"].as_str().unwrap_or("").to_lowercase();
+            // smart reuse: if a window of this app already exists, focus it instead of launching another
+            let (match_keys, cmd) = match n.as_str() {
+                "teams" | "microsoft teams" | "ms teams" => (
+                    vec!["teams", "ompifgpmddkgmclendfeacglnodjjndh"],
+                    "/opt/microsoft/msedge/microsoft-edge --user-data-dir=/home/ehnxnsm/.config/edge-auto-randevu --profile-directory=Default --app-id=ompifgpmddkgmclendfeacglnodjjndh '--app-url=https://teams.cloud.microsoft/?clientType=pwa' --ozone-platform=x11",
+                ),
+                "edge" | "browser" | "microsoft edge" => (
+                    vec!["cheap-skydive-edge"],
+                    "/opt/microsoft/msedge/microsoft-edge --ozone-platform=x11 --user-data-dir=/home/ehnxnsm/.config/cheap-skydive-edge --no-first-run --no-default-browser-check",
+                ),
+                "firefox" => (vec!["firefox"], "firefox"),
+                "terminal" => (vec!["terminal", "xterm"], "xterm -fa Monospace -fs 12 -bg black -fg white -T Terminal"),
+                _ => return Ok((format!("unknown app {n:?}; known: teams, edge, firefox, terminal"), false)),
+            };
+            for key in &match_keys {
+                if let Some(w) = input::find_windows(key).into_iter().next() {
+                    let _ = input::focus_window(&w.id);
+                    return Ok((format!("'{n}' is ALREADY OPEN — focused the existing window: class={} \"{}\" (id={})", w.class, w.title, w.id), false));
+                }
+            }
+            std::process::Command::new("bash")
+                .arg("-lc")
+                .arg(cmd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("cannot launch {n}: {e}"))?;
+            // wait for a matching window to actually exist, then focus it
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut found = None;
+            while std::time::Instant::now() < deadline {
+                for key in &match_keys {
+                    if let Some(w) = input::find_windows(key).into_iter().next() {
+                        found = Some(w);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            match found {
+                Some(w) => {
+                    let _ = input::focus_window(&w.id);
+                    (format!("launched '{n}' and focused its window: class={} \"{}\" (id={})", w.class, w.title, w.id), false)
+                }
+                None => (format!("launched '{n}' but no window appeared after 20s (check list_windows)"), false),
+            }
+        }
+        "list_windows" => (input::window_report(), false),
+        "focus_window" => {
+            let q = args["query"].as_str().ok_or("focus_window: missing query")?;
+            match input::find_windows(q).into_iter().next() {
+                Some(w) => {
+                    input::focus_window(&w.id)?;
+                    (format!("focused window class={} \"{}\" (id={})", w.class, w.title, w.id), false)
+                }
+                None => (format!("no window matches {q:?}; open windows:\n{}", input::window_report()), false),
+            }
+        }
+        "open_url" => {
+            let url = args["url"].as_str().ok_or("open_url: missing url")?.to_string();
+            let new_tab = args["new_tab"].as_bool().unwrap_or(true);
+            let edge_win = input::find_windows("cheap-skydive-edge").into_iter().next();
+            if new_tab {
+                let cmd = format!("/opt/microsoft/msedge/microsoft-edge --ozone-platform=x11 --user-data-dir=/home/ehnxnsm/.config/cheap-skydive-edge --no-first-run --no-default-browser-check --new-tab '{}'", url.replace('\'', "'\\''"));
+                std::process::Command::new("bash")
+                    .arg("-lc")
+                    .arg(&cmd)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("cannot open url: {e}"))?;
+                // wait briefly for the window and focus the agent-profile Edge window
+                for _ in 0..30 {
+                    if let Some(w) = input::find_windows("cheap-skydive-edge").into_iter().next() {
+                        let _ = input::focus_window(&w.id);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                let status = match edge_win {
+                    Some(w) => format!("reused the existing Edge window ({}) in a new tab", w.id),
+                    None => "launched the agent's Edge window (new)".to_string(),
+                };
+                (format!("opened URL {url} in Microsoft Edge — {status}; window focused"), false)
+            } else {
+                let w = edge_win.ok_or("no Edge window is open; call open_url with new_tab=true or open_app('edge') first")?;
+                input::focus_window(&w.id)?;
+                let active = input::active_window_id().unwrap_or_default();
+                let active_class = input::list_windows().into_iter().find(|x| x.id.eq_ignore_ascii_case(&active)).map(|x| x.class.to_lowercase()).unwrap_or_default();
+                if !active_class.contains("edge") {
+                    return Ok((format!("NOT typed: focused window is not Edge (active class={active_class:?}); open_url aborted"), false));
+                }
+                input::key("ctrl+l")?;
+                std::thread::sleep(Duration::from_millis(200));
+                input::key("ctrl+a")?;
+                input::type_text(&url)?;
+                input::key("Return")?;
+                (format!("navigated the existing Edge window ({}) to {url}", w.id), false)
+            }
+        }
+        "read" => {
+            let what = args["what"].as_str().unwrap_or("all visible text");
+            let (img, _p) = snap(cfg, state, repaint, step_n)?;
+            let (w, h) = img.dimensions();
+            let (desc, dt) = locate::describe(
+                &eye_cfg,
+                &format!(
+                    "This is a {w}x{h} desktop screenshot. Read the screen like an OCR/text extractor for a blind operator. Focus on: {what}. Transcribe the visible text content accurately (headlines, post titles, article snippets, numbers, buttons, URLs). Do not hallucinate; say if the screen is blank or loading. Up to 350 words."
+                ),
+                &img,
+                700,
+                1400,
+            )?;
+            log(state, repaint, LineKind::Eyes, format!("eyes read ({:.1}s): {}", dt, desc));
+            (format!("SCREEN TEXT:\n{desc}"), false)
+        }
+        "wait" => {
+            let secs = args["seconds"].as_f64().unwrap_or(1.0);
+            let end = std::time::Instant::now() + Duration::from_secs_f64(secs.max(0.0));
+            while std::time::Instant::now() < end {
+                if state.lock().unwrap().stop {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            (format!("waited {secs:.1}s"), false)
+        }
+        "scroll" => {
+            let ticks = args["ticks"].as_i64().unwrap_or(3) as i32;
+            if let (Some(x), Some(y)) = (args["x"].as_u64(), args["y"].as_u64()) {
+                input::move_mouse(x as u32, y as u32)?;
+            }
+            input::scroll(ticks)?;
+            (format!("scrolled {ticks} ticks"), false)
+        }
+        "done" => {
+            let summary = args["summary"].as_str().unwrap_or("done").to_string();
+            (summary, true)
+        }
+        "blocked" => {
+            let summary = args["summary"].as_str().unwrap_or("blocked").to_string();
+            (summary, true)
+        }
+        "run_python" => {
+            let code = args["code"].as_str().ok_or("run_python: missing code")?;
+            let out = std::process::Command::new("timeout")
+                .args(["60", "python3", "-c", code])
+                .env("DISPLAY", std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into()))
+                .env("YDOTOOL_SOCKET", "/tmp/.ydotool_socket")
+                .output()
+                .map_err(|e| format!("cannot run python: {e}"))?;
+            let mut txt = String::from_utf8_lossy(&out.stdout).to_string();
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            if !err.trim().is_empty() {
+                if !txt.is_empty() { txt.push('\n'); }
+                txt.push_str("[stderr] ");
+                txt.push_str(err.trim());
+            }
+            if txt.trim().is_empty() {
+                txt = format!("(no output, exit code {})", out.status.code().unwrap_or(-1));
+            }
+            let txt: String = txt.chars().take(4000).collect();
+            (txt, false)
+        }
+        other => (format!("unknown tool {other}"), false),
+    };
+    Ok(result)
+}
+
+/// Spawn the agent thread for the given goal.
+pub fn spawn_agent(
+    goal: String,
+    cfg: AgentConfig,
+    state: Arc<Mutex<AgentState>>,
+    repaint: Arc<dyn Fn() + Send + Sync + 'static>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let run_t0 = std::time::Instant::now();
+        {
+            let mut s = state.lock().unwrap();
+            s.running = true;
+            s.stop = false;
+            s.goal = goal.clone();
+            s.lines.clear();
+            s.tools.clear();
+            s.step = 0;
+            s.latest_point = None;
+            s.latest_screenshot = None;
+            s.prompt_tokens = 0;
+            s.completion_tokens = 0;
+            s.credits = 0.0;
+            s.elapsed_secs = 0.0;
+            s.source = if cfg.source.is_empty() { "gui".into() } else { cfg.source.clone() };
+            s.status = "starting agent...".into();
+            s.brain_model = cfg.brain_model.clone();
+            s.eye_model = cfg.eye_model.clone();
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            s.started_epoch = secs;
+            let (y, mo, d, h, mi, se) = epoch_to_utc(secs);
+            s.started = format!("{y:04}{mo:02}{d:02}_{h:02}{mi:02}{se:02}");
+        }
+        repaint();
+        log(&state, &repaint, LineKind::Goal, format!("GOAL: {goal}"));
+        if cfg.api_key.trim().is_empty() {
+            log(&state, &repaint, LineKind::Error, "EVREN_LLM_API_KEY is missing");
+            state.lock().unwrap().running = false;
+            repaint();
+            return;
+        }
+        // Keep our own window out of screenshots while the agent runs.
+        let _ = input::minimize_app();
+        std::thread::sleep(Duration::from_millis(400));
+
+        // Automatic initial observation: screenshot + OS window report BEFORE the brain asks anything.
+        let mut init_obs = String::new();
+        {
+            let init_id = {
+                let mut s = state.lock().unwrap();
+                let id = s.tools.len() as u32 + 1;
+                s.tools.push(ToolEvent {
+                    id,
+                    step: 0,
+                    name: "auto_observe".into(),
+                    args: "{}".into(),
+                    agent: format!("framework → eyes({})", cfg.eye_model),
+                    in_progress: true,
+                    ..Default::default()
+                });
+                id
+            };
+            log(&state, &repaint, LineKind::Eyes, "auto initial observation (screenshot + OS window list)...");
+            let t0 = std::time::Instant::now();
+            let eyes_before = locate::eyes_totals();
+            match exec_tool("screenshot", &json!({}), &cfg, &state, &repaint, 0) {
+                Ok((txt, _)) => init_obs = txt,
+                Err(e) => init_obs = format!("initial screenshot failed: {e}"),
+            }
+            let dur = t0.elapsed().as_secs_f64();
+            let eyes_after = locate::eyes_totals();
+            let (d_in, d_out, d_cr) = (eyes_after.0 - eyes_before.0, eyes_after.1 - eyes_before.1, eyes_after.2 - eyes_before.2);
+            {
+                let mut s = state.lock().unwrap();
+                let shot = s.latest_screenshot.clone();
+                s.prompt_tokens += d_in;
+                s.completion_tokens += d_out;
+                s.credits += d_cr;
+                if let Some(t) = s.tools.iter_mut().find(|t| t.id == init_id) {
+                    t.result = init_obs.clone();
+                    t.duration = dur;
+                    t.ok = !init_obs.starts_with("initial screenshot failed");
+                    t.in_progress = false;
+                    t.done = true;
+                    t.screenshot = shot;
+                    t.tokens_in = d_in;
+                    t.tokens_out = d_out;
+                    t.credits = d_cr;
+                }
+            }
+            log(&state, &repaint, LineKind::ToolResult, format!("<- initial observation ready ({:.1}s)", dur));
+        }
+
+        // Phase 0: the controller (a second brainstorm pass) writes a short plan for the executor.
+        let mut plan = String::new();
+        {
+            let plan_body = json!({
+                "model": cfg.brain_model,
+                "max_tokens": 400,
+                "temperature": 0.0,
+                "messages": [
+                    {"role": "system", "content": "You are the planning controller of a desktop automation agent on Ubuntu GNOME. Do not call tools. Given a goal, write a short numbered plan (3-7 concrete steps) for an operator that can call: see(what?) (vision description / OCR text), click(target) (finds + clicks an element by visual description), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), done(summary). Mention the exact sequence of tools: e.g. open('https://news.ycombinator.com'), wait 5, see(what='top posts'), done(summary). Be concise, no explanation."},
+                    {"role": "user", "content": format!("Goal: {goal}")}
+                ]
+            });
+            let url = format!("{}/chat/completions", cfg.base_url);
+            match ureq::post(&url)
+                .set("X-API-Key", &cfg.api_key)
+                .set("Content-Type", "application/json")
+                .timeout(std::time::Duration::from_secs(120))
+                .send_json(plan_body)
+            {
+                Ok(resp) => {
+                    if let Ok(v) = resp.into_json::<Value>() {
+                        if let Some(u) = v.get("usage") {
+                            let mut st = state.lock().unwrap();
+                            st.prompt_tokens += u["prompt_tokens"].as_u64().unwrap_or(0);
+                            st.completion_tokens += u["completion_tokens"].as_u64().unwrap_or(0);
+                            st.credits += usage_credits(u);
+                        }
+                        plan = v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
+                    }
+                }
+                Err(e) => {
+                    log(&state, &repaint, LineKind::Error, format!("planner error: {e}"));
+                }
+            }
+        }
+        if !plan.is_empty() {
+            log(&state, &repaint, LineKind::Brain, format!("PLAN: {}", plan));
+        }
+
+        let tools = tool_schemas();
+        let mut messages: Vec<Value> = vec![
+            json!({"role": "system", "content": system_prompt(&cfg)}),
+            json!({"role": "user", "content": format!("Goal: {goal}\n\nAUTOMATIC INITIAL OBSERVATION taken just now before your first step:\n{init_obs}\n\nController plan (you may adapt it if the screen shows something else):\n{}", plan)}),
+        ];
+
+        for step_n in 0..cfg.max_steps {
+            if state.lock().unwrap().stop {
+                break;
+            }
+            {
+                let mut s = state.lock().unwrap();
+                s.step = step_n + 1;
+                if s.stop { break; }
+                s.status = format!("brain step {} of {}", step_n + 1, cfg.max_steps);
+            }
+            repaint();
+            let (resp, dt) = match chat(&cfg, &mut messages, &tools) {
+                Ok(r) => r,
+                Err(e) => {
+                    log(&state, &repaint, LineKind::Error, format!("brain error: {e}"));
+                    break;
+                }
+            };
+            if let Some(u) = resp.get("usage") {
+                let mut s = state.lock().unwrap();
+                s.prompt_tokens += u["prompt_tokens"].as_u64().unwrap_or(0);
+                s.completion_tokens += u["completion_tokens"].as_u64().unwrap_or(0);
+                s.credits += usage_credits(u);
+            }
+            let msg = &resp["choices"][0]["message"];
+            let reasoning = msg.get("reasoning").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if !reasoning.is_empty() {
+                log(&state, &repaint, LineKind::Brain, format!("brain ({}): {}", dt, reasoning));
+            }
+            if !content.is_empty() {
+                log(&state, &repaint, LineKind::Brain, format!("brain: {}", content));
+            }
+            if state.lock().unwrap().stop {
+                log(&state, &repaint, LineKind::Error, "stop requested — stopping");
+                break;
+            }
+            let tool_calls = msg.get("tool_calls").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            if tool_calls.is_empty() {
+                log(&state, &repaint, LineKind::Brain, "(no tool call; continuing)");
+                messages.push(json!({"role": "assistant", "content": content}));
+                messages.push(json!({"role": "user", "content": "Continue: call a tool (screenshot, locate, click, ...) or done(summary=...)."}));
+                continue;
+            }
+            // assistant message goes into the history as-is (content + tool_calls)
+            messages.push(json!({
+                "role": "assistant",
+                "content": if content.is_empty() { Value::Null } else { json!(content) },
+                "tool_calls": tool_calls
+            }));
+            let mut finished = false;
+            for tc in tool_calls.iter() {
+                if state.lock().unwrap().stop {
+                    break;
+                }
+                let call_id = tc["id"].as_str().unwrap_or("").to_string();
+                let name = tc["function"]["name"].as_str().unwrap_or("");
+                let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                log(&state, &repaint, LineKind::ToolCall, format!("-> tool {}({})", name, args_str));
+                let ev_id = {
+                    let mut s = state.lock().unwrap();
+                    s.status = format!("step {}: {}({})", step_n + 1, name, args_str);
+                    let id = s.tools.len() as u32 + 1;
+                    let agent_label = match name {
+                        "locate" => format!("brain({}) → eyes({})", cfg.brain_model, cfg.eye_model),
+                        "screenshot" | "read" => format!("brain({}) → eyes({})", cfg.brain_model, cfg.eye_model),
+                        _ => format!("brain({})", cfg.brain_model),
+                    };
+                    s.tools.push(ToolEvent {
+                        id,
+                        step: step_n + 1,
+                        name: name.to_string(),
+                        args: args_str.to_string(),
+                        agent: agent_label,
+                        in_progress: true,
+                        ..Default::default()
+                    });
+                    id
+                };
+                repaint();
+                let t_call = std::time::Instant::now();
+                let eyes_before = locate::eyes_totals();
+                let (result_text, is_done) = match exec_tool(name, &args, &cfg, &state, &repaint, step_n + 1) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        log(&state, &repaint, LineKind::Error, format!("   tool error: {e}"));
+                        (format!("ERROR: {e}"), false)
+                    }
+                };
+                let dur = t_call.elapsed().as_secs_f64();
+                let eyes_after = locate::eyes_totals();
+                let (d_in, d_out, d_cr) = (eyes_after.0 - eyes_before.0, eyes_after.1 - eyes_before.1, eyes_after.2 - eyes_before.2);
+                {
+                    let mut s = state.lock().unwrap();
+                    let shot = s.latest_screenshot.clone();
+                    s.prompt_tokens += d_in;
+                    s.completion_tokens += d_out;
+                    s.credits += d_cr;
+                    if let Some(t) = s.tools.iter_mut().find(|t| t.id == ev_id) {
+                        t.result = result_text.clone();
+                        t.duration = dur;
+                        t.ok = !result_text.starts_with("ERROR") && !result_text.starts_with("unknown");
+                        t.in_progress = false;
+                        t.done = true;
+                        t.tokens_in = d_in;
+                        t.tokens_out = d_out;
+                        t.credits = d_cr;
+                        if matches!(name, "screenshot" | "locate" | "read" | "see" | "click" | "scroll" | "click_target" | "scroll_target") {
+                            t.screenshot = shot;
+                        }
+                    }
+                }
+                log(&state, &repaint, LineKind::ToolResult, format!("<- {} ({:.1}s)", result_text, dur));
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": result_text
+                }));
+                if is_done {
+                    if name == "blocked" {
+                        log(&state, &repaint, LineKind::Blocked, format!("BLOCKED: {result_text}"));
+                    } else {
+                        log(&state, &repaint, LineKind::Done, format!("DONE: {result_text}"));
+                    }
+                    finished = true;
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+        let _ = input::restore_app();
+        {
+            let mut s = state.lock().unwrap();
+            s.running = false;
+            s.stop = false;
+            s.status = if s.lines.iter().any(|l| l.kind == LineKind::Blocked) { "blocked — see report".into() } else if s.lines.iter().any(|l| l.kind == LineKind::Done) { "goal done".into() } else { "stopped / max steps".into() };
+            s.elapsed_secs = run_t0.elapsed().as_secs_f64();
+            let _ = save_session(&s);
+        }
+        repaint();
+    })
+}
+
+
+fn epoch_to_utc(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    // civil-from-days (Howard Hinnant)
+    let days = (secs / 86400) as i64;
+    let rem = (secs % 86400) as u32;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as i64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+pub fn sessions_dir() -> PathBuf {
+    paths::sessions_dir()
+}
+
+/// File name used for a saved session (`<started>_<goal-slug>.json`).
+pub fn session_file_name(s: &AgentState) -> String {
+    let stamp = if s.started.is_empty() { "session".to_string() } else { s.started.clone() };
+    let slug: String = s.short_goal().chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+    format!("{stamp}_{slug}.json")
+}
+
+fn save_session(s: &AgentState) -> std::io::Result<()> {
+    let dir = sessions_dir();
+    std::fs::create_dir_all(&dir)?;
+    let json = serde_json::to_string_pretty(s).unwrap_or_default();
+    std::fs::write(dir.join(session_file_name(s)), json)
+}
+
+/// Load sessions from the XDG data dir plus legacy repo-relative dirs,
+/// de-duplicated by (started, goal); newest first.
+pub fn load_sessions() -> Vec<(PathBuf, AgentState)> {
+    let mut out: Vec<(PathBuf, AgentState)> = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for dir in paths::sessions_dirs() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x == "json").unwrap_or(false)).collect();
+        files.sort();
+        for p in files {
+            let Ok(txt) = std::fs::read_to_string(&p) else { continue };
+            let Ok(st) = serde_json::from_str::<AgentState>(&txt) else { continue };
+            let key = (st.started.clone(), st.goal.clone());
+            if !st.started.is_empty() && seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            out.push((p, st));
+        }
+    }
+    out.sort_by(|a, b| b.1.started.cmp(&a.1.started));
+    out
+}

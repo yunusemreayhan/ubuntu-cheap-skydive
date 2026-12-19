@@ -1,0 +1,101 @@
+.TH CHEAP\-SKYDIVE 1 2026-12-19 "cheap-skydive 0.2.0" "User Commands"
+.SH NAME
+cheap\-skydive \- prompt-driven desktop automation agent for Ubuntu/GNOME
+.SH SYNOPSIS
+.B cheap\-skydive
+.RI [ run
+.IR options ]
+.IR goal...
+.br
+.B cheap\-skydive
+.RI [ sessions
+.IR list | show | delete "" ...]
+.br
+.B cheap\-skydive
+.IR locate-image " image target"
+.br
+.B cheap\-skydive
+.RB [ --help | --version ]
+.SH DESCRIPTION
+Cheap Skydive performs tasks on the desktop from a plain-language prompt.
+A tool-calling "brain" model plans and drives the desktop through
+high-level tools (see, click, type, press, open, scroll, windows, focus),
+while a small vision model ("eyes") locates UI elements by recursively
+subdividing screenshots, which makes pixel-accurate clicking work with
+small vision-language models.
+.PP
+Without arguments it opens the graphical interface: a chat-style window
+with the prompt history on the left (groupable by month, week, weekday
+and day), the current conversation in the centre, expandable background
+actions (thoughts, tool calls, screenshots sent to the vision model,
+token/credit usage and durations) and a prompt bar with dictation.
+.SH COMMANDS
+.TP
+.B run, agent
+Non-interactive mode: run one goal and print the answer.
+The goal may also be read from standard input by passing \fB\-\fP.
+.TP
+.BI sessions\ list\ [--json]
+List recorded runs (GUI and CLI history).
+.TP
+.BI sessions\ show\ prefix
+Show one recorded run whose started timestamp starts with \fIprefix\fP.
+.TP
+.BI sessions\ delete\ prefix
+Delete recorded run(s) matching \fIprefix\fP.
+.TP
+.BI locate\-image\ image\ target
+Locate a UI element described by \fItarget\fP in a screenshot file and
+print its pixel coordinates. Used for testing the grounding algorithm.
+.SH OPTIONS
+.TP
+.B --json
+Machine-readable result on stdout (progress goes to stderr).
+.TP
+.BI --quiet ", " -q
+Print only the final answer.
+.TP
+.BI --brain \ model
+Override the conversation (brain) model from the settings.
+.TP
+.BI --eye \ model
+Override the vision (eyes) model from the settings.
+.TP
+.BI --max\-steps \ n
+Override the maximum number of brain steps.
+.TP
+.B -h, --help
+Show a summary of commands and options.
+.TP
+.B -V, --version
+Print the program version.
+.SH EXIT STATUS
+For \fBrun\fP: 0 = goal done, 1 = blocked/failed, 2 = usage error,
+3 = agent error.
+.SH ENVIRONMENT
+.TP
+.B EVREN_LLM_API_KEY
+API key for the (OpenAI-compatible) EVREN LLM gateway. May also be set in
+\fI~/.config/evren/keys.env\fP.
+.TP
+.B XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_CACHE_HOME
+Base directories for settings, session records and screenshots.
+.TP
+.B CHEAP_SKYDIVE_CONFIG_DIR, CHEAP_SKYDIVE_DATA_DIR, CHEAP_SKYDIVE_CACHE_DIR
+Direct overrides for the three directories above.
+.SH FILES
+.TP
+.I ~/.config/cheap-skydive/settings.json
+Models and locator settings (editable in the GUI settings window).
+.TP
+.I ~/.local/share/cheap-skydive/sessions/*.json
+One JSON record per run (goal, tools, tokens, duration, screenshots).
+.TP
+.I ~/.cache/cheap-skydive/shots/
+Screenshots taken during runs.
+.SH SEE ALSO
+.BR xdotool (1),
+.BR wmctrl (1),
+.BR ydotool (1)
+.SH AUTHORS
+Yunus Emre Ayhan.

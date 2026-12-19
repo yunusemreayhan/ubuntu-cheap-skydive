@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 *.marked.png
 *.crop.png
+dist/
+app/settings.json
+app/target/

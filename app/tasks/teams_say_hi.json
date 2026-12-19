@@ -1,0 +1,65 @@
+{
+  "name": "Say hi to Yunus Ayhan on Teams",
+  "steps": [
+    {
+      "action": "exec",
+      "value": "/opt/microsoft/msedge/microsoft-edge --user-data-dir=/home/ehnxnsm/.config/edge-auto-randevu --profile-directory=Default --app-id=ompifgpmddkgmclendfeacglnodjjndh '--app-url=https://teams.cloud.microsoft/?clientType=pwa'",
+      "desc": "Launch Microsoft Teams (PWA)"
+    },
+    {
+      "action": "wait",
+      "seconds": 14.0,
+      "desc": "Wait for Teams to load"
+    },
+    {
+      "action": "click",
+      "target": "the 'Chat' button in the Teams left sidebar",
+      "desc": "Open Chat"
+    },
+    {
+      "action": "wait",
+      "seconds": 2.0,
+      "desc": "Wait for the chat page"
+    },
+    {
+      "action": "click",
+      "target": "the 'New chat' / 'To:' search box at the top of the chat pane",
+      "desc": "Focus the user search box"
+    },
+    {
+      "action": "type",
+      "value": "yunus ayhan",
+      "desc": "Search for the user 'yunus ayhan'"
+    },
+    {
+      "action": "wait",
+      "seconds": 2.0,
+      "desc": "Wait for user search results"
+    },
+    {
+      "action": "click",
+      "target": "the search result for the user 'Yunus Ayhan' (a person's name with an email below it, not a message)",
+      "desc": "Pick the user Yunus Ayhan"
+    },
+    {
+      "action": "wait",
+      "seconds": 2.0,
+      "desc": "Wait for the chat to open"
+    },
+    {
+      "action": "type",
+      "value": "hi",
+      "desc": "Say hi in the chat"
+    },
+    {
+      "action": "key",
+      "value": "enter",
+      "desc": "Send the message"
+    },
+    {
+      "action": "wait",
+      "seconds": 1.0,
+      "desc": "Wait for the message to be sent"
+    }
+  ]
+}

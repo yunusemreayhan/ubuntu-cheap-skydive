@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <g fill="none" stroke="#e8eaed" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
+    <!-- handle -->
+    <path d="M26 11 h12"/>
+    <!-- lid -->
+    <path d="M10 20 H54"/>
+    <!-- body -->
+    <path d="M17 20 L20.5 49 Q21.2 55 27 55 H37 Q42.8 55 43.5 49 L47 20" fill="#ffffff" fill-opacity="0.10"/>
+    <!-- slats -->
+    <path d="M26 29 V46" stroke-width="3.5"/>
+    <path d="M32 29 V46" stroke-width="3.5"/>
+    <path d="M38 29 V46" stroke-width="3.5"/>
+  </g>
+</svg>

@@ -1,0 +1,13 @@
+cheap-skydive (0.2.0) unstable; urgency=medium
+
+  * Proper Linux installation: .deb package (make deb) and make install,
+    with desktop entry, AppStream metainfo and hicolor icon set.
+  * XDG locations for settings, sessions and screenshots; the screenshot
+    portal helper is embedded in the binary.
+  * Non-interactive CLI: `cheap-skydive run` with --json/--quiet output and
+    meaningful exit codes; `sessions list|show|delete` for the records.
+    CLI runs share the GUI history (badged [CLI]).
+  * GUI history can be grouped by any combination of Month, Week, Weekday
+    and Day (nested collapsibles); redesigned conversation delete buttons.
+
+ -- Yunus Emre Ayhan <yunusemreayhan@users.noreply.github.com>  Sat, 19 Dec 2026 14:00:00 +0300

@@ -104,3 +104,235 @@ set -a; source ~/.config/evren/keys.env; set +a
 python3 proto/locate.py --image shots/frozen_do.png \
   --target "the 'Sign up' button" --grid 2 --trace-dir shots/trace --gt 1576,216
 ```
+
+## Rust app (`app/`)
+
+`cheap-skydive` — an egui desktop window that runs the hybrid locator over a JSON task file.
+
+```bash
+cd app
+cargo build --release          # binary: target/release/cheap-skydive
+# on this GNOME/Wayland laptop the window only appeared when forced to X11:
+env -u WAYLAND_DISPLAY DISPLAY=:0 ./target/debug/cheap-skydive
+```
+
+- Left: steps list with status icons (`[ ]` pending, `>>>` running, `[x]` done, `[!]` failed),
+  live trace lines under the running step, click a step to inspect its log/point.
+- Centre: settings (model, binary-until px, stop-at px, overlap, upscale, key check),
+  the latest screenshot with a red crosshair on the located click point.
+- Bottom: combined log.
+- Top bar: task picker (from `app/tasks/*.json`), **Run**, **Stop**.
+- Input: `ydotool` (needs `ydotoold` running; socket `/tmp/.ydotool_socket`).
+- Screenshot: `app/helpers/shot.py` via xdg-desktop-portal.
+- Hidden CLI for testing the locator on an image file:
+  `cheap-skydive locate-image shots/frozen_do.png "the 'Decline all' button"`
+  (verified 10/10 on the frozen set with the Rust port).
+- Sample task `app/tasks/teams_say_hi.json`: Super → type "teams" → open Teams → Chat →
+  search "deniz engin" → pick user → type "hi" → Enter.
+
+Task step schema: `{"name": "...", "steps": [{"action": "key|type|wait|click|click_at|move|scroll",
+"value": "...", "target": "visual description", "desc": "...", "seconds": 1.0, "button": 1, "x": 0, "y": 0}]}`
+
+## Feedback refine loop (`proto/feedback.py`)
+
+User idea: draw a coloured crosshair on the screenshot, ask the model for a pixel offset
+`dx=<int> dy=<int>` (or `OK`), move the marker, redraw in the next colour, repeat.
+Images are sent as OpenAI-style `image_url` data URLs in `/v1/chat/completions`.
+Full screenshot downscaled to 1536px wide with the marker drawn (a 220px crop around the
+marker fails: the model cannot see the target and answers OK immediately).
+
+`proto/small_test.py` (Blender screenshot, 13x9 px Outliner eye/camera icons):
+hybrid locator ~4.1 s, feedback refine ~2.3 s (3 calls), total ~6.4 s for the smallest
+buttons; hybrid alone lands 5-50 px away, feedback pulls within ~5-15 px.
+
+## Rust input backend fix
+
+`ydotool` mouse motion/click is not picked up by the X server here (typing works);
+so `app/src/input.rs` uses `xdotool` with `DISPLAY=:0` for mouse+keys. The app minimizes
+its own window while a task runs (screenshots capture the whole screen) and restores it at the end.
+Task step `"exec"` launches a command in the background (used to start the Teams PWA).
+Sample task: `app/tasks/teams_say_hi.json` -> message Yunus Ayhan.
+
+## Generic goal-driven agent (`app/src/agent.rs`)
+
+Free-form prompt instead of fixed task steps. A tool-calling "brain" (`deepseek-v4.1-flash`)
+drives the desktop through primitive tools; a small VLM "eyes" (`qwen3-vl-30b`) does the seeing.
+
+- Brain tools: `screenshot` (eyes describe the screen in text), `locate` (eyes do the hybrid
+  2x2 binary/cells search -> pixel), `click`, `type_text`, `key`, `open_app` (teams/firefox/terminal),
+  `wait`, `scroll`, `done`.
+- GUI: `Agent` / `Tasks` tabs. Transcript shows brain reasoning (blue), tool calls (cyan),
+  tool results, and every eyes step (grey) live — good for debugging failures.
+  Settings: Brain/Eye model names, locate knobs, key status, latest screenshot + crosshair.
+- Headless for testing: `cheap-skydive agent "say hi to Yunus Ayhan on Teams"`.
+- Screen wake: a fully black portal screenshot (idle screen) triggers `loginctl unlock-session` +
+  mouse wiggle and a retry.
+- Teams is launched with `--ozone-platform=x11` because X11 input (xdotool) does not reach a
+  Wayland-native Edge window.
+- Verified 2026-12-19: goal "say hi to Yunus Ayhan on Teams" -> opened Teams, Chat, typed "hi",
+  Return, confirmed the sent bubble (agent_14.png), called `done`, ~30 brain tokens k / 1.2k.
+
+## Agentic GUI (conversation list + transcript + tool panel)
+
+`app/src/main.rs` rewritten around conversations:
+- Left: conversation list (one per goal; saved under `app/sessions/<timestamp>_<goal>.json` on finish, reloaded at start).
+- Centre: the root agent transcript (goal, PLAN, brain reasoning, tool calls/results, eyes steps, DONE).
+- Bottom (resizable, `tool panel` checkbox): expandable list of every tool call — `#id step · ✓/✗ name(args) · agent · duration · N eyes steps`.
+  Expanding a row shows: Used by (brain model → eyes model), args, duration, every eyes line, the screenshot sent to
+  the VLM, and the result.
+- Top: goal box, Run/Stop, status, token counters, model + locate knobs.
+- Each tool call is stored as `ToolEvent { id, step, name, args, agent, eyes[], screenshot, result, duration, ok }`.
+
+## HN test (verified 2026-12-19)
+
+Goal "Open Microsoft Edge, go to https://news.ycombinator.com and summarize the top 5 posts".
+The controller planned; the agent launched Edge (dedicated profile `~/.config/cheap-skydive-edge`,
+X11, auto-activated), opened the URL, waited, and `read` extracted the list via the eyes model;
+`done` returned the 5 posts matching the real front page (Anna's Archive Torrent Swarm Triage,
+Muse Glimmer 1.5, Cyberpunk 2077 on M5 Max, Gemini Helium, Ask HN: open models).
+
+## Smart tools: automatic initial observation + OS window awareness
+
+- At the start of every agent run the framework takes a screenshot + OS window list and the
+  eyes model's description automatically ("auto_observe" tool event #1) and feeds it into the
+  first user message — the brain does not need to ask for a first screenshot.
+- Every `screenshot` result now includes `wmctrl -lxG` data: OS line, every X window's
+  class / title / geometry / desktop / [ACTIVE] marker.
+- New tools: `list_windows()` and `focus_window(query)` (matches title or class substring, activates it).
+- `open_app` is idempotent: if a window of the app already exists it is focused (result says
+  "ALREADY OPEN — focused the existing window ..."), else launches and polls up to 20 s for the
+  window to exist, then focuses it.
+- `open_url`: matches the agent Edge window by profile marker `cheap-skydive-edge` (NOT the
+  generic "Microsoft-edge" class, which also matches the Teams PWA), reuses it in a new tab or
+  navigates it (validates the active window really is Edge before typing Ctrl+L).
+- Verified 2026-12-19: with Edge already on HN, the agent saw it from the automatic observation,
+  skipped launching, read the top 5; `focus_window('Hacker News')` focuses the window;
+  Teams goal sent "Hi Yunus!" again and verified the sent bubble.
+
+## Chat-style GUI + generic high-level tools + settings + dictation (2026-12-19)
+
+Tools are now generic, high-level actions (the brain no longer sees coordinates or eyes sub-steps):
+`see(what?)`, `click(target|x,y)` (locate+click internally), `type(text)`, `press(key)`,
+`open(app|url)`, `scroll(ticks, target?)`, `wait(seconds)`, `windows()`, `focus(query)`, `done(summary)`.
+Old names are still accepted as aliases.
+
+`app/src/main.rs` is now a chat (SMS-like) window:
+- Left: Chats list (one conversation per prompt; saved in `app/sessions/`).
+- Centre: user prompt bubble on the right; "⚙ Background actions — N tools · M thoughts" collapsible
+  showing plan/thoughts/tool calls (each tool expands to everything the eyes model did, the screenshot
+  sent to the VLM, and the result); the final answer bubble from `done(summary=...)` on the left.
+  While running the activity block is auto-opened with a spinner + current status line.
+- Bottom: message input + **Dictate** button (records 16 kHz wav with arecord, transcribes via
+  `POST /v1/audio/transcriptions` with the dictation model, puts text into the input) + Send.
+- Settings window: gateway base URL, reload models from `GET /v1/models`, pickers for the
+  Conversation (tool-capable) model, Vision (VLM) model, Dictation (ASR) model, plus locate knobs.
+  Saved to `app/settings.json`.
+- Tauri v2 conversion was not done yet (still eframe/egui).
+
+## Fixes 2026-12-19 (user trial: typing/Enter in terminal, Stop, multiline input)
+
+- Root cause of "typing into terminal did not work, Enter did not work": open('terminal') launched
+  `gnome-terminal`, which is a native **Wayland** window on this session; xdotool (XTEST) keyboard/mouse
+  cannot reach Wayland surfaces (same reason Teams was forced to X11). open('terminal') now launches
+  `xterm` (X11) — verified: typed `echo hello-from-terminal` + Return, read output back.
+- Stop: now stops ALL running conversations (not only the currently selected one) and the agent loop
+  checks the stop flag before each tool call too. A tool call already in flight (eyes HTTP request,
+  up to ~10-30 s) still finishes before stopping.
+- Prompt input is now a wrapping multiline text box (2 rows min, grows with text); Enter = newline,
+  Ctrl+Enter = send.
+
+## Installing on Linux
+
+Cheap Skydive follows the usual freedesktop / XDG conventions: the binary
+lands in `PREFIX/bin`, the desktop entry, metainfo and icons in the matching
+`share/` locations, and all runtime data in the XDG directories below.
+
+### Option A: .deb package (Ubuntu/Debian)
+
+```bash
+make deb                                     # builds dist/cheap-skydive_<version>_<arch>.deb
+sudo apt install ./dist/cheap-skydive_*.deb  # installs to /usr (pulls runtime deps)
+sudo apt remove cheap-skydive                # uninstall (your history in ~/.local/share stays)
+```
+
+### Option B: `make install` (any distro)
+
+```bash
+make install PREFIX=$HOME/.local   # user install, no sudo (make sure ~/.local/bin is in PATH)
+# or
+sudo make install PREFIX=/usr      # system-wide
+
+make uninstall PREFIX=$HOME/.local # remove the installed files again
+```
+
+### Runtime dependencies
+
+The .deb declares them; for a manual/`make install` setup install:
+
+```bash
+sudo apt install xdotool wmctrl x11-utils xterm python3-gi gir1.9-glib-2.0 python3-pil alsa-utils
+```
+
+(`xdotool`/`wmctrl` drive X11 windows, `xterm` is the X11 terminal the agent
+types into, `python3-gi`+Pillow back the Wayland screenshot helper,
+`alsa-utils` provides `arecord` for dictation. `ydotool` is recommended.
+Microsoft Edge/Teams are used from `/opt/microsoft/msedge` when present.)
+
+### Data locations (XDG)
+
+| what     | where                                                                |
+|----------|----------------------------------------------------------------------|
+| settings | `$XDG_CONFIG_HOME/cheap-skydive/settings.json` (~/.config/...)       |
+| history  | `$XDG_DATA_HOME/cheap-skydive/sessions/*.json` (~/.local/share/...)  |
+| shots    | `$XDG_CACHE_HOME/cheap-skydive/shots/` (~/.cache/...), helpers too  |
+
+Override with `CHEAP_SKYDIVE_CONFIG_DIR` / `CHEAP_SKYDIVE_DATA_DIR` /
+`CHEAP_SKYDIVE_CACHE_DIR`. Old repo-relative locations (`app/sessions/`,
+`app/settings.json`, `app/shots/`) are still read, so previous dev runs keep
+showing up in the history. The screenshot helper (`app/helpers/shot.py`) is
+embedded in the binary and materialised into the cache dir, so an installed
+`/usr/bin/cheap-skydive` works from any working directory.
+
+### Icon / desktop integration
+
+The emblem (parachute + cursor, `packaging/icons/hicolor/scalable/apps/*.svg`)
+is installed in all hicolor sizes plus the scalable SVG; the desktop entry and
+AppStream metainfo use the reverse-DNS id
+`com.github.yunusemreayhan.cheap-skydive`. Regenerate the PNGs with
+`python3 packaging/render-icons.py` (needs `cairosvg`).
+
+## Non-interactive CLI mode
+
+```bash
+cheap-skydive run "open Teams and say hi to Yunus Ayhan"   # human-readable progress + answer
+cheap-skydive run --json "list the open windows"           # JSON on stdout, progress on stderr
+cheap-skydive run --quiet "summarize the top HN posts"     # print only the final answer
+echo "open the terminal and run df -h" | cheap-skydive run -   # goal from stdin
+cheap-skydive run --brain <model> --eye <model> --max-steps 30 "<goal>"
+cheap-skydive sessions list [--json]        # recorded runs (GUI + CLI, same history)
+cheap-skydive sessions show 20261219_104558 # replay one record
+cheap-skydive sessions delete 20261219_104558
+cheap-skydive locate-image <image> "<target description>"
+```
+
+Exit codes for `run`: `0` goal done, `1` blocked/failed, `2` usage error,
+`3` agent error. Every CLI run is saved into the same session store as GUI
+runs (badged `[CLI]` in the GUI, with a `source` field in the JSON) and shows
+up in the left history panel — including while the GUI is already open (it
+re-polls the session dir every few seconds).
+
+## GUI history grouping
+
+The left panel is the full history (GUI chats and CLI runs). Under
+**Group by** you can tick any combination of **Month**, **Week**, **Weekday**
+and **Day**; the list then nests collapsible sections in that fixed order
+(Month › Week › Weekday › Day) — e.g. Month+Week+Day gives
+*December 2026 › 2026 · Week 51 › Sat 19 Dec 2026 › chats*, Weekday alone
+groups every Monday together, and no ticks means a flat list. The choice is
+saved with the settings. A level that would hold a single group (e.g. Weekday
+"Saturday" containing only "Sat 19 Dec") is skipped automatically — headers
+appear only where grouping actually branches, with no duplicate indents.
+Deleting: the trash-can button on a row arms for 4 s
+(second click, now shown as a red **?**, confirms) — or right-click a row and choose
+*Delete this conversation*. **Delete all** sits at the top of the panel
+(two-step confirm) and keeps any currently running chats.

@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.github.yunusemreayhan.cheap-skydive</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Cheap Skydive</name>
+  <summary>Desktop automation agent using a small vision model for UI grounding</summary>
+  <description>
+    <p>
+      Cheap Skydive is a desktop agent that performs tasks on an Ubuntu/GNOME desktop
+      from a plain-language prompt. A tool-calling "brain" model plans and drives the
+      desktop through high-level tools (see, click, type, press, open, scroll, windows),
+      while a small vision model ("eyes") locates UI elements by recursively subdividing
+      screenshots — the approach that makes pixel-accurate clicking work with small VLMs.
+    </p>
+    <p>
+      Every run is recorded (tools used, screenshots sent to the vision model, token and
+      credit usage, duration) and can be browsed in the GUI history or replayed from the
+      non-interactive <code>cheap-skydive run</code> CLI.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.github.yunusemreayhan.cheap-skydive.desktop</launchable>
+  <provides>
+    <binary>cheap-skydive</binary>
+  </provides>
+  <categories>
+    <category>Utility</category>
+    <category>System</category>
+  </categories>
+  <keywords>
+    <keyword>agent</keyword>
+    <keyword>automation</keyword>
+    <keyword>vision</keyword>
+    <keyword>llm</keyword>
+    <keyword>desktop</keyword>
+  </keywords>
+  <url type="homepage">https://github.com/yunusemreayhan/ubuntu-cheap-skydive</url>
+  <developer>
+    <id>com.github.yunusemreayhan</id>
+    <name>Yunus Emre Ayhan</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.2.0" date="2026-12-19">
+      <description>
+        <p>Proper Linux installation (.deb and make install), XDG data locations, app icon and desktop integration, non-interactive CLI mode with JSON output, and groupable history (month/week/weekday/day).</p>
+      </description>
+    </release>
+  </releases>
+</component>

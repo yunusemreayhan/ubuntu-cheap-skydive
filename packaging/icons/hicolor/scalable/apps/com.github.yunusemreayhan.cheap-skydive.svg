@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b2a5b"/>
+      <stop offset="0.55" stop-color="#155e9e"/>
+      <stop offset="1" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="canopy" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fbbf24"/>
+      <stop offset="1" stop-color="#f97316"/>
+    </linearGradient>
+    <clipPath id="canopyClip">
+      <path d="M84 218 A172 172 0 0 1 428 218 L392 218 A36 36 0 0 1 320 218 A36 36 0 0 1 248 218 A36 36 0 0 1 176 218 A36 36 0 0 1 104 218 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- rounded app tile -->
+  <rect x="8" y="8" width="496" height="496" rx="108" fill="url(#bg)"/>
+
+  <!-- stars / sky dots -->
+  <g fill="#ffffff">
+    <circle cx="88" cy="86" r="7" opacity="0.85"/>
+    <circle cx="150" cy="52" r="4" opacity="0.6"/>
+    <circle cx="392" cy="70" r="6" opacity="0.8"/>
+    <circle cx="442" cy="128" r="4" opacity="0.55"/>
+    <circle cx="64" cy="160" r="4" opacity="0.5"/>
+    <circle cx="256" cy="44" r="5" opacity="0.7"/>
+  </g>
+
+  <!-- parachute cords converging on the cursor tip -->
+  <g stroke="#ffffff" stroke-width="8" stroke-linecap="round" opacity="0.92">
+    <line x1="108" y1="222" x2="252" y2="330"/>
+    <line x1="182" y1="232" x2="254" y2="332"/>
+    <line x1="256" y1="234" x2="256" y2="334"/>
+    <line x1="330" y1="232" x2="258" y2="332"/>
+    <line x1="404" y1="222" x2="260" y2="330"/>
+  </g>
+
+  <!-- canopy -->
+  <path d="M84 218 A172 172 0 0 1 428 218 L392 218 A36 36 0 0 1 320 218 A36 36 0 0 1 248 218 A36 36 0 0 1 176 218 A36 36 0 0 1 104 218 Z" fill="url(#canopy)"/>
+  <g clip-path="url(#canopyClip)" fill="#ffffff" opacity="0.30">
+    <path d="M168 40 L216 40 L196 240 L148 240 Z"/>
+    <path d="M248 32 L280 32 L280 240 L248 240 Z"/>
+    <path d="M296 40 L344 40 L364 240 L316 240 Z"/>
+  </g>
+  <path d="M84 218 A172 172 0 0 1 428 218" fill="none" stroke="#ffffff" stroke-width="6" opacity="0.35"/>
+
+  <!-- mouse cursor hanging below the parachute -->
+  <path d="M256 322 L256 448 L292 412 L313 458 L336 448 L315 402 L360 402 Z"
+        fill="#ffffff" stroke="#0b2a5b" stroke-width="11" stroke-linejoin="round"/>
+</svg>

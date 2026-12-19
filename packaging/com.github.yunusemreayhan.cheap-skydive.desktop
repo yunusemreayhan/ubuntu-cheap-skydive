@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Cheap Skydive
+GenericName=Desktop Agent
+Comment=Prompt-driven Ubuntu desktop automation with a small vision model
+Exec=cheap-skydive
+Icon=com.github.yunusemreayhan.cheap-skydive
+Terminal=false
+Categories=Utility;System;
+Keywords=agent;automation;vision;llm;desktop;gnome;
+StartupNotify=true
+StartupWMClass=cheap-skydive

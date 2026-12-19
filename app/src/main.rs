@@ -1,0 +1,1602 @@
+mod agent;
+mod input;
+mod locate;
+mod paths;
+mod shot;
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+
+use agent::{AgentConfig, AgentState, LineKind, ToolEvent};
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+
+fn load_api_key() -> String {
+    if let Ok(k) = std::env::var("EVREN_LLM_API_KEY") {
+        if !k.trim().is_empty() {
+            return k.trim().to_string();
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = Path::new(&home).join(".config/evren/keys.env");
+        if let Ok(s) = std::fs::read_to_string(p) {
+            for line in s.lines() {
+                if let Some(v) = line.strip_prefix("EVREN_LLM_API_KEY=") {
+                    return v.trim().trim_matches('"').trim_matches('\'').to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+// ---------------------------------------------------------------- settings
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ModelInfo {
+    id: String,
+    tools: bool,
+    vision: bool,
+    audio: bool,
+    thinking: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Settings {
+    base_url: String,
+    brain_model: String,
+    eye_model: String,
+    asr_model: String,
+    switch_side: u32,
+    max_side: u32,
+    overlap: f32,
+    upscale: u32,
+    #[serde(default)]
+    group_month: bool,
+    #[serde(default)]
+    group_week: bool,
+    #[serde(default)]
+    group_weekday: bool,
+    #[serde(default = "default_true")]
+    group_day: bool,
+    #[serde(skip)]
+    models: Vec<ModelInfo>,
+    #[serde(skip)]
+    models_error: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            base_url: "https://evren-llmapi.ssyz.org.tr/v1".into(),
+            brain_model: "deepseek-v4.1-flash".into(),
+            eye_model: "qwen3-vl-30b".into(),
+            asr_model: "qwen3-asr-1.7b".into(),
+            switch_side: 250,
+            max_side: 100,
+            overlap: 0.25,
+            upscale: 1024,
+            group_month: false,
+            group_week: false,
+            group_weekday: false,
+            group_day: true,
+            models: Vec::new(),
+            models_error: String::new(),
+        }
+    }
+}
+
+impl Settings {
+    fn load(api_key: &str) -> Self {
+        let mut candidates = vec![paths::settings_path()];
+        candidates.extend(paths::legacy_settings_paths());
+        let mut found: Option<Settings> = None;
+        for c in &candidates {
+            if let Ok(t) = std::fs::read_to_string(c) {
+                if let Ok(v) = serde_json::from_str(&t) {
+                    found = Some(v);
+                    break;
+                }
+            }
+        }
+        let mut s: Settings = found.unwrap_or_default();
+        if !api_key.is_empty() {
+            s.fetch_models(api_key);
+        }
+        s
+    }
+    fn save(&self) {
+        let path = paths::settings_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = serde_json::to_string_pretty(self).map(|t| std::fs::write(&path, t));
+    }
+    fn fetch_models(&mut self, api_key: &str) {
+        self.models_error.clear();
+        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        let resp = ureq::get(&url)
+            .set("X-API-Key", api_key)
+            .timeout(std::time::Duration::from_secs(20))
+            .call();
+        match resp {
+            Ok(r) => match r.into_json::<serde_json::Value>() {
+                Ok(v) => {
+                    let mut out = Vec::new();
+                    for m in v["data"].as_array().cloned().unwrap_or_default() {
+                        let id = m["id"].as_str().unwrap_or("").to_string();
+                        if id.is_empty() || id == "auto" {
+                            continue;
+                        }
+                        let caps = &m["capabilities"];
+                        let mods: Vec<String> = m["modalities"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                            .unwrap_or_default();
+                        out.push(ModelInfo {
+                            id,
+                            tools: caps["tools"].as_bool().unwrap_or(false),
+                            vision: caps["vision"].as_bool().unwrap_or(false) || mods.iter().any(|x| x == "image"),
+                            audio: mods.iter().any(|x| x == "audio"),
+                            thinking: caps["thinking"].as_bool().unwrap_or(false),
+                        });
+                    }
+                    out.sort_by(|a, b| a.id.cmp(&b.id));
+                    self.models = out;
+                }
+                Err(e) => self.models_error = format!("bad model list JSON: {e}"),
+            },
+            Err(e) => self.models_error = format!("cannot fetch models: {e}"),
+        }
+    }
+    fn brain_models(&self) -> Vec<String> {
+        self.models.iter().filter(|m| m.tools).map(|m| m.id.clone()).collect()
+    }
+    fn vision_models(&self) -> Vec<String> {
+        self.models.iter().filter(|m| m.vision && m.tools).map(|m| m.id.clone()).collect()
+    }
+    fn asr_models(&self) -> Vec<String> {
+        self.models.iter().filter(|m| m.audio).map(|m| m.id.clone()).collect()
+    }
+}
+
+// ---------------------------------------------------------------- cli modes
+
+fn cli_locate(args: &[String]) -> i32 {
+    if args.len() < 4 {
+        eprintln!("usage: cheap-skydive locate-image <image> <target>");
+        return 2;
+    }
+    let cfg = locate::LocateConfig { api_key: load_api_key(), ..Default::default() };
+    let img = match image::open(&args[2]) {
+        Ok(im) => im.to_rgb8(),
+        Err(e) => {
+            eprintln!("cannot open {}: {e}", args[2]);
+            return 2;
+        }
+    };
+    let t0 = std::time::Instant::now();
+    let mut progress = |line: &str| println!("    {line}");
+    match locate::locate(&img, &args[3], &cfg, &mut progress) {
+        Ok(r) => {
+            println!("POINT ({}, {}) calls={} time={:.2}s", r.point.0, r.point.1, r.calls, t0.elapsed().as_secs_f64());
+            0
+        }
+        Err(e) => {
+            eprintln!("locate failed: {e}");
+            1
+        }
+    }
+}
+
+const VERSION_HELP: &str = concat!(
+    "Cheap Skydive ", env!("CARGO_PKG_VERSION"), " — a cheap desktop agent for Ubuntu/GNOME\n",
+    "\n",
+    "Usage:\n",
+    "  cheap-skydive                  Open the GUI\n",
+    "  cheap-skydive run [options] <goal...>     Non-interactive: run one goal, print the answer\n",
+    "  cheap-skydive agent <goal...>             Alias of `run`\n",
+    "  cheap-skydive locate-image <image> <target>   Locate a UI element in a screenshot file\n",
+    "  cheap-skydive sessions list [--json]      List recorded runs (GUI + CLI history)\n",
+    "  cheap-skydive sessions show <prefix>      Show one recorded run by started-timestamp prefix\n",
+    "  cheap-skydive sessions delete <prefix>    Delete recorded run(s) matching the prefix\n",
+    "  cheap-skydive --help | --version\n",
+    "\n",
+    "Run options:\n",
+    "  --json             Machine-readable result on stdout (progress goes to stderr)\n",
+    "  --quiet, -q        Print only the final answer\n",
+    "  --brain <model>    Override the conversation (brain) model from settings\n",
+    "  --eye <model>      Override the vision (eyes) model from settings\n",
+    "  --max-steps <n>    Override the maximum brain steps\n",
+    "  -                  Read the goal from stdin instead of argv\n",
+    "\n",
+    "Exit codes for `run`: 0 = goal done, 1 = blocked/failed, 2 = usage error, 3 = agent error\n",
+    "\n",
+    "Environment: EVREN_LLM_API_KEY (or ~/.config/evren/keys.env); XDG_CONFIG_HOME,\n",
+    "XDG_DATA_HOME, XDG_CACHE_HOME control where settings/sessions/shots live.\n",
+);
+
+fn final_answer(s: &AgentState) -> (String, bool) {
+    // (answer text, blocked?)
+    for l in s.lines.iter().rev() {
+        if l.kind == LineKind::Done {
+            return (l.text.strip_prefix("DONE: ").unwrap_or(&l.text).to_string(), false);
+        }
+        if l.kind == LineKind::Blocked {
+            return (l.text.strip_prefix("BLOCKED: ").unwrap_or(&l.text).to_string(), true);
+        }
+    }
+    (String::new(), false)
+}
+
+fn cli_run(args: &[String]) -> i32 {
+    use std::io::Read as _;
+    let mut json_out = false;
+    let mut quiet = false;
+    let mut brain: Option<String> = None;
+    let mut eye: Option<String> = None;
+    let mut max_steps: Option<u32> = None;
+    let mut goal_parts: Vec<String> = Vec::new();
+    let mut i = 2usize;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "--json" => json_out = true,
+            "--quiet" | "-q" => quiet = true,
+            "--help" | "-h" | "help" => {
+                print!("{VERSION_HELP}");
+                return 0;
+            }
+            "--brain" => {
+                if i + 1 >= args.len() { eprintln!("--brain needs a model name"); return 2; }
+                brain = Some(args[i + 1].clone()); i += 1;
+            }
+            "--eye" => {
+                if i + 1 >= args.len() { eprintln!("--eye needs a model name"); return 2; }
+                eye = Some(args[i + 1].clone()); i += 1;
+            }
+            "--max-steps" => {
+                if i + 1 >= args.len() { eprintln!("--max-steps needs a number"); return 2; }
+                match args[i + 1].parse::<u32>() {
+                    Ok(n) => max_steps = Some(n),
+                    Err(_) => { eprintln!("--max-steps: bad number {:?}", args[i + 1]); return 2; }
+                }
+                i += 1;
+            }
+            "-" => {
+                let mut buf = String::new();
+                let _ = std::io::stdin().read_to_string(&mut buf);
+                goal_parts.push(buf.trim().to_string());
+            }
+            other if other.starts_with("--brain=") => brain = Some(other.trim_start_matches("--brain=").to_string()),
+            other if other.starts_with("--eye=") => eye = Some(other.trim_start_matches("--eye=").to_string()),
+            other if other.starts_with("--max-steps=") => {
+                match other.trim_start_matches("--max-steps=").parse::<u32>() {
+                    Ok(n) => max_steps = Some(n),
+                    Err(_) => { eprintln!("--max-steps: bad number in {other:?}"); return 2; }
+                }
+            }
+            other if other.starts_with('-') => {
+                eprintln!("unknown option {other:?} (try --help)");
+                return 2;
+            }
+            other => goal_parts.push(other.to_string()),
+        }
+        i += 1;
+    }
+    let goal = goal_parts.join(" ");
+    if goal.trim().is_empty() {
+        eprintln!("usage: cheap-skydive run [--json] [--quiet] [--brain M] [--eye M] [--max-steps N] \"<goal>\"");
+        return 2;
+    }
+    paths::ensure_dirs();
+    let api_key = load_api_key();
+    let settings = Settings::load(&api_key);
+    let mut cfg = AgentConfig {
+        api_key,
+        base_url: settings.base_url.clone(),
+        brain_model: brain.unwrap_or_else(|| settings.brain_model.clone()),
+        eye_model: eye.unwrap_or_else(|| settings.eye_model.clone()),
+        switch_side: settings.switch_side,
+        max_side: settings.max_side,
+        overlap: settings.overlap,
+        upscale: settings.upscale,
+        source: "cli".into(),
+        ..Default::default()
+    };
+    if let Some(n) = max_steps {
+        cfg.max_steps = n;
+    }
+    let goal_for_state = goal.clone();
+    let state = Arc::new(Mutex::new(AgentState::default()));
+    let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let h = agent::spawn_agent(goal, cfg, state.clone(), repaint);
+    let mut printed = 0usize;
+    loop {
+        let (lines, finished) = {
+            let s = state.lock().unwrap();
+            let lines: Vec<agent::AgentLine> = s.lines[printed.min(s.lines.len())..].to_vec();
+            (lines, h.is_finished())
+        };
+        for l in &lines {
+            if json_out {
+                eprintln!("{}", l.text);
+            } else if !quiet {
+                println!("{}", l.text);
+            }
+            printed += 1;
+        }
+        if finished {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let _ = h.join();
+    let s = state.lock().unwrap();
+    let (answer, blocked) = final_answer(&s);
+    let done_ok = s.lines.iter().any(|l| l.kind == LineKind::Done);
+    let session_file = paths::sessions_dir().join(agent::session_file_name(&s));
+    if json_out {
+        let tools: Vec<serde_json::Value> = s.tools.iter().map(|t| serde_json::json!({
+            "id": t.id, "name": t.name, "ok": t.ok, "duration_secs": t.duration,
+            "tokens_in": t.tokens_in, "tokens_out": t.tokens_out, "credits": t.credits,
+        })).collect();
+        println!("{}", serde_json::json!({
+            "goal": goal_for_state,
+            "status": s.status,
+            "done": done_ok,
+            "blocked": blocked,
+            "answer": answer,
+            "started": s.started,
+            "source": "cli",
+            "elapsed_secs": s.elapsed_secs,
+            "tokens_in": s.prompt_tokens,
+            "tokens_out": s.completion_tokens,
+            "credits": s.credits,
+            "brain_model": s.brain_model,
+            "eye_model": s.eye_model,
+            "session_file": session_file.display().to_string(),
+            "tools": tools,
+        }));
+    } else if quiet {
+        if !answer.is_empty() {
+            println!("{answer}");
+        } else {
+            println!("{} (tokens {}+{}, {:.4} CR)", s.status, s.prompt_tokens, s.completion_tokens, s.credits);
+        }
+    } else {
+        println!("-- final: {} (tokens {}+{}, {:.4} CR, took {:.1}s)", s.status, s.prompt_tokens, s.completion_tokens, s.credits, s.elapsed_secs);
+        for t in &s.tools {
+            println!("TOOL #{} {} {}({}) -> {:.1}s ok={} eyes={} tokens={}+{}", t.id, t.agent, t.name, t.args, t.duration, t.ok, t.eyes.len(), t.tokens_in, t.tokens_out);
+        }
+        println!("-- session saved: {}", session_file.display());
+    }
+    if done_ok {
+        0
+    } else if blocked {
+        1
+    } else {
+        3
+    }
+}
+
+fn cli_sessions(args: &[String]) -> i32 {
+    let sub = args.get(2).map(|x| x.as_str()).unwrap_or("");
+    paths::ensure_dirs();
+    let disk = agent::load_sessions();
+    match sub {
+        "list" => {
+            let json_out = args.iter().any(|a| a == "--json");
+            if json_out {
+                let items: Vec<serde_json::Value> = disk.iter().map(|(p, st)| {
+                    let (ans, blocked) = final_answer(st);
+                    serde_json::json!({
+                        "started": st.started, "goal": st.goal, "status": st.status,
+                        "source": if st.source.is_empty() { "gui" } else { &st.source },
+                        "done": st.lines.iter().any(|l| l.kind == LineKind::Done),
+                        "blocked": blocked, "answer": ans,
+                        "tokens_in": st.prompt_tokens, "tokens_out": st.completion_tokens,
+                        "credits": st.credits, "elapsed_secs": st.elapsed_secs,
+                        "file": p.display().to_string(),
+                    })
+                }).collect();
+                println!("{}", serde_json::Value::Array(items));
+            } else if disk.is_empty() {
+                println!("(no recorded sessions)");
+            } else {
+                for (p, st) in &disk {
+                    let src = if st.source.is_empty() { "gui" } else { &st.source };
+                    println!("{}  [{src}]  {}  {}", st.started, st.status, st.short_goal());
+                    println!("    {}", p.display());
+                }
+            }
+            0
+        }
+        "show" => {
+            let Some(prefix) = args.get(3) else { eprintln!("usage: cheap-skydive sessions show <started-prefix>"); return 2 };
+            match disk.iter().find(|(_, st)| st.started.starts_with(prefix.as_str())) {
+                Some((p, st)) => {
+                    println!("-- {} ({})", p.display(), if st.source.is_empty() { "gui" } else { &st.source });
+                    for l in &st.lines {
+                        println!("{}", l.text);
+                    }
+                    println!("-- final: {} (tokens {}+{}, {:.4} CR, took {:.1}s)", st.status, st.prompt_tokens, st.completion_tokens, st.credits, st.elapsed_secs);
+                    0
+                }
+                None => { eprintln!("no session matching {prefix:?}"); 1 }
+            }
+        }
+        "delete" => {
+            let Some(prefix) = args.get(3) else { eprintln!("usage: cheap-skydive sessions delete <started-prefix>"); return 2 };
+            let mut n = 0;
+            for dir in paths::sessions_dirs() {
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with(prefix.as_str()) && std::fs::remove_file(e.path()).is_ok() {
+                        n += 1;
+                        println!("deleted {}", e.path().display());
+                    }
+                }
+            }
+            if n == 0 { eprintln!("no session matching {prefix:?}"); 1 } else { 0 }
+        }
+        _ => {
+            eprintln!("usage: cheap-skydive sessions list [--json] | show <prefix> | delete <prefix>");
+            2
+        }
+    }
+}
+
+// ---------------------------------------------------------------- app
+
+struct Conversation {
+    state: Arc<Mutex<AgentState>>,
+    /// Session JSON this conversation was loaded from / will reload from (None = unsaved draft).
+    session_path: Option<PathBuf>,
+}
+
+struct App {
+    conversations: Vec<Conversation>,
+    selected: usize,
+    settings: Settings,
+    settings_open: bool,
+    input: String,
+    api_key: String,
+    icon_tex: Option<egui::TextureHandle>,
+    trash_tex: Option<egui::TextureHandle>,
+    pending_delete: Option<(usize, std::time::Instant)>,
+    delete_all_armed: bool,
+    delete_all_at: std::time::Instant,
+    last_refresh: std::time::Instant,
+    // dictation
+    recorder: Option<std::process::Child>,
+    rec_path: PathBuf,
+    asr_rx: Option<Receiver<Result<String, String>>>,
+    asr_busy: bool,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        paths::ensure_dirs();
+        let api_key = load_api_key();
+        let settings = Settings::load(&api_key);
+        // App emblem shown in the top bar (same PNG the desktop icon is built from).
+        let icon_tex = image::load_from_memory(include_bytes!("../assets/cheap-skydive-256.png")).ok().map(|im| {
+            let rgb = im.to_rgb8();
+            let (w, h) = rgb.dimensions();
+            let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for px in rgb.pixels() {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            let cimg = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            cc.egui_ctx.load_texture("app-icon", cimg, egui::TextureOptions::LINEAR)
+        });
+        // Rubbish-bin icon for the conversation delete buttons (rendered from app/assets/trash.svg).
+        let trash_tex = image::load_from_memory(include_bytes!("../assets/trash-96.png")).ok().map(|im| {
+            let rgb = im.to_rgba8();
+            let (w, h) = rgb.dimensions();
+            let cimg = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgb.into_raw());
+            cc.egui_ctx.load_texture("trash-icon", cimg, egui::TextureOptions::LINEAR)
+        });
+        let mut conversations: Vec<Conversation> = agent::load_sessions()
+            .into_iter()
+            .map(|(p, st)| Conversation { state: Arc::new(Mutex::new(st)), session_path: Some(p) })
+            .collect();
+        if conversations.is_empty() {
+            conversations.push(Conversation { state: Arc::new(Mutex::new(AgentState::default())), session_path: None });
+        }
+        Self {
+            conversations,
+            selected: 0,
+            settings,
+            settings_open: false,
+            input: String::new(),
+            api_key,
+            icon_tex,
+            trash_tex,
+            pending_delete: None,
+            delete_all_armed: false,
+            delete_all_at: std::time::Instant::now(),
+            last_refresh: std::time::Instant::now(),
+            recorder: None,
+            rec_path: std::env::temp_dir().join("cheap-skydive-dictation.wav"),
+            asr_rx: None,
+            asr_busy: false,
+        }
+    }
+
+    fn selected_state(&self) -> Arc<Mutex<AgentState>> {
+        self.conversations[self.selected].state.clone()
+    }
+
+    fn send_prompt(&mut self, ctx: &egui::Context) {
+        let text = self.input.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if self.selected_state().lock().unwrap().running {
+            return;
+        }
+        self.input.clear();
+        // Reuse an empty conversation, otherwise start a new thread.
+        let reuse = {
+            let st = self.selected_state();
+            let s = st.lock().unwrap();
+            s.lines.is_empty()
+        };
+        if !reuse {
+            self.conversations.push(Conversation { state: Arc::new(Mutex::new(AgentState::default())), session_path: None });
+            self.selected = self.conversations.len() - 1;
+        }
+        let state = self.selected_state();
+        let cfg = AgentConfig {
+            api_key: self.api_key.trim().to_string(),
+            base_url: self.settings.base_url.clone(),
+            brain_model: self.settings.brain_model.clone(),
+            eye_model: self.settings.eye_model.clone(),
+            switch_side: self.settings.switch_side,
+            max_side: self.settings.max_side,
+            overlap: self.settings.overlap,
+            upscale: self.settings.upscale,
+            source: "gui".into(),
+            ..Default::default()
+        };
+        let repaint: Arc<dyn Fn() + Send + Sync> = {
+            let ctx = ctx.clone();
+            Arc::new(move || ctx.request_repaint())
+        };
+        agent::spawn_agent(text, cfg, state, repaint);
+    }
+
+    fn toggle_mic(&mut self, ctx: &egui::Context) {
+        if self.recorder.is_some() {
+            // stop recording
+            if let Some(mut child) = self.recorder.take() {
+                let pid = child.id();
+                let _ = std::process::Command::new("kill").arg("-INT").arg(pid.to_string()).status();
+                let _ = child.wait();
+            }
+            // transcribe in background
+            let path = self.rec_path.clone();
+            let api_key = self.api_key.clone();
+            let base = self.settings.base_url.clone();
+            let model = self.settings.asr_model.clone();
+            let (tx, rx) = mpsc::channel();
+            self.asr_rx = Some(rx);
+            self.asr_busy = true;
+            std::thread::spawn(move || {
+                let res = transcribe(&base, &api_key, &model, &path);
+                let _ = tx.send(res);
+            });
+        } else {
+            // start recording 16 kHz mono wav
+            let child = std::process::Command::new("arecord")
+                .args(["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav"])
+                .arg(&self.rec_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            match child {
+                Ok(c) => {
+                    self.recorder = Some(c);
+                }
+                Err(e) => {
+                    self.settings.models_error = format!("cannot start arecord: {e}");
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn poll_asr(&mut self) {
+        if let Some(rx) = &self.asr_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.asr_busy = false;
+                match res {
+                    Ok(text) => {
+                        if !self.input.is_empty() {
+                            self.input.push(' ');
+                        }
+                        self.input.push_str(text.trim());
+                    }
+                    Err(e) => self.settings.models_error = format!("dictation failed: {e}"),
+                }
+                self.asr_rx = None;
+            }
+        }
+    }
+
+    fn group_dims(&self) -> Vec<GroupDim> {
+        // Fixed nesting order: Month > Week > Weekday > Day.
+        let mut dims = Vec::new();
+        if self.settings.group_month { dims.push(GroupDim::Month); }
+        if self.settings.group_week { dims.push(GroupDim::Week); }
+        if self.settings.group_weekday { dims.push(GroupDim::Weekday); }
+        if self.settings.group_day { dims.push(GroupDim::Day); }
+        dims
+    }
+
+    fn remove_session_files(started: &str) {
+        if started.is_empty() {
+            return;
+        }
+        for dir in paths::sessions_dirs() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with(started) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
+    fn delete_conversation(&mut self, i: usize) {
+        if i >= self.conversations.len() {
+            return;
+        }
+        let started = self.conversations[i].state.lock().unwrap().started.clone();
+        Self::remove_session_files(&started);
+        self.conversations.remove(i);
+        self.pending_delete = None;
+        if self.conversations.is_empty() {
+            self.conversations.push(Conversation { state: Arc::new(Mutex::new(AgentState::default())), session_path: None });
+        }
+        if self.selected >= self.conversations.len() {
+            self.selected = self.conversations.len() - 1;
+        } else if i < self.selected {
+            self.selected -= 1;
+        }
+    }
+
+    fn delete_all(&mut self) {
+        for c in self.conversations.iter() {
+            let started = c.state.lock().unwrap().started.clone();
+            Self::remove_session_files(&started);
+        }
+        self.conversations.retain(|c| c.state.lock().unwrap().running);
+        self.delete_all_armed = false;
+        self.pending_delete = None;
+        if self.conversations.is_empty() {
+            self.conversations.push(Conversation { state: Arc::new(Mutex::new(AgentState::default())), session_path: None });
+        }
+        self.selected = self.conversations.len() - 1;
+    }
+
+    /// Merge sessions found on disk (e.g. finished by a `cheap-skydive run`
+    /// CLI call while the GUI is open) into the list; drop ones deleted on disk.
+    fn reload_sessions(&mut self) {
+        let sel_key = self.conversations.get(self.selected).map(|c| {
+            let st = c.state.lock().unwrap();
+            (st.started.clone(), st.goal.clone())
+        });
+        for (path, st) in agent::load_sessions() {
+            let key = (st.started.clone(), st.goal.clone());
+            let pos = self.conversations.iter().position(|c| {
+                if c.session_path.as_ref() == Some(&path) {
+                    return true;
+                }
+                let cur = c.state.lock().unwrap();
+                !cur.started.is_empty() && (cur.started.clone(), cur.goal.clone()) == key
+            });
+            match pos {
+                Some(i) => {
+                    if self.conversations[i].session_path.is_none() {
+                        self.conversations[i].session_path = Some(path.clone());
+                    }
+                    let mut cur = self.conversations[i].state.lock().unwrap();
+                    if !cur.running {
+                        *cur = st;
+                    }
+                }
+                None => {
+                    self.conversations.push(Conversation { state: Arc::new(Mutex::new(st)), session_path: Some(path) });
+                }
+            }
+        }
+        self.conversations.retain(|c| {
+            let st = c.state.lock().unwrap();
+            st.running || c.session_path.as_ref().map(|p| p.exists()).unwrap_or(true)
+        });
+        if self.conversations.is_empty() {
+            self.conversations.push(Conversation { state: Arc::new(Mutex::new(AgentState::default())), session_path: None });
+        }
+        if let Some(k) = sel_key {
+            if let Some(pos) = self.conversations.iter().position(|c| {
+                let st = c.state.lock().unwrap();
+                (st.started.clone(), st.goal.clone()) == k
+            }) {
+                self.selected = pos;
+            }
+        }
+        if self.selected >= self.conversations.len() {
+            self.selected = self.conversations.len() - 1;
+        }
+    }
+
+    fn render_conv_row(&mut self, ui: &mut egui::Ui, m: &ConvMeta, del: &mut Option<usize>) {
+        let selected = self.selected == m.idx;
+        let armed = self.pending_delete.map(|(i, _)| i) == Some(m.idx);
+        ui.horizontal(|ui| {
+            let btn_w = 34.0f32;
+            let text_w = (ui.available_width() - btn_w - 8.0).max(70.0);
+            let mut clicked = false;
+            let resp = ui.allocate_ui_with_layout(
+                egui::vec2(text_w, 0.0),
+                egui::Layout::left_to_right(egui::Align::TOP),
+                |ui| {
+                    ui.set_max_width(text_w);
+                    let label = format!("{}\n{} · {}", m.title, m.sub, m.date_line);
+                    let r = ui.add(egui::SelectableLabel::new(selected, egui::RichText::new(label).size(12.5)));
+                    if r.clicked() {
+                        clicked = true;
+                    }
+                    let r = r.on_hover_text(format!("{}\nstarted: {}", m.title, if m.started.is_empty() { "(draft)" } else { &m.started }));
+                    r
+                },
+            ).inner;
+            if clicked {
+                self.selected = m.idx;
+                self.pending_delete = None;
+            }
+            // Right-click -> Delete (immediate, the explicit menu is the confirmation).
+            resp.context_menu(|ui| {
+                if ui.button("Delete this conversation").clicked() {
+                    *del = Some(m.idx);
+                    ui.close_menu();
+                }
+            });
+            if !m.running {
+                // Trash-can SVG icon (embedded PNG); while armed show a red "?"
+                // confirm button instead. Plain "x" is the fallback if the
+                // icon texture failed to load (default font has no ✕ glyph).
+                let r = if armed {
+                    let btn = egui::Button::new(egui::RichText::new("?").color(egui::Color32::from_rgb(255, 90, 90)).strong().size(14.0))
+                        .min_size(egui::vec2(30.0, 28.0));
+                    ui.add(btn).on_hover_text("Click again to delete this conversation")
+                } else if let Some(tex) = &self.trash_tex {
+                    ui.add(
+                        egui::ImageButton::new(egui::Image::new((tex.id(), egui::vec2(17.0, 17.0))))
+                            .tint(egui::Color32::WHITE),
+                    )
+                    .on_hover_text("Delete this conversation")
+                } else {
+                    let btn = egui::Button::new(egui::RichText::new("x").color(egui::Color32::from_rgb(235, 150, 150)).strong().size(14.0))
+                        .min_size(egui::vec2(30.0, 28.0));
+                    ui.add(btn).on_hover_text("Delete this conversation")
+                };
+                if r.clicked() {
+                    if armed {
+                        *del = Some(m.idx);
+                    } else {
+                        self.pending_delete = Some((m.idx, std::time::Instant::now()));
+                    }
+                }
+            }
+        });
+        ui.add_space(2.0);
+    }
+
+    fn render_conv_list(&mut self, ui: &mut egui::Ui, items: &[ConvMeta], del: &mut Option<usize>) {
+        for m in items {
+            self.render_conv_row(ui, m, del);
+            if del.is_some() {
+                break;
+            }
+        }
+    }
+
+    /// Recursive collapsible grouping: one nesting level per enabled dimension.
+    fn render_grouped(&mut self, ui: &mut egui::Ui, items: Vec<ConvMeta>, dims: &[GroupDim], prefix: &str, del: &mut Option<usize>) {
+        if dims.is_empty() || items.is_empty() {
+            self.render_conv_list(ui, &items, del);
+            return;
+        }
+        let dim = dims[0];
+        let mut groups: Vec<(String, String, Vec<ConvMeta>)> = Vec::new();
+        for m in &items {
+            let Some(d) = &m.date else { continue };
+            let (key, label) = group_key(dim, d);
+            match groups.iter_mut().find(|g| g.0 == key) {
+                Some(g) => g.2.push(m.clone()),
+                None => groups.push((key, label, vec![m.clone()])),
+            }
+        }
+        if dim == GroupDim::Weekday {
+            groups.sort_by(|a, b| {
+                let ka: usize = a.0.parse().unwrap_or(9);
+                let kb: usize = b.0.parse().unwrap_or(9);
+                ka.cmp(&kb)
+            });
+        }
+        // Best practice: a level that does not split this set (a single group)
+        // carries no information — skip it entirely (no header, no extra
+        // indent). E.g. Weekday "Saturday" holding only the day "Sat 19 Dec",
+        // or a month/week containing a single day. Headers only appear where
+        // the grouping actually branches; rows still show their full date.
+        if groups.len() == 1 {
+            if dims.len() == 1 {
+                self.render_conv_list(ui, &items, del);
+            } else {
+                self.render_grouped(ui, items, &dims[1..], prefix, del);
+            }
+            return;
+        }
+        for (key, label, gitems) in groups {
+            if del.is_some() {
+                break;
+            }
+            let new_prefix = format!("{prefix}/{key}");
+            let count = gitems.len();
+            egui::CollapsingHeader::new(format!("{} ({})", label, count))
+                .id_salt(("hist-grp", new_prefix.clone()))
+                .default_open(prefix.is_empty())
+                .show(ui, |ui| {
+                    self.render_grouped(ui, gitems, &dims[1..], &new_prefix, del);
+                });
+        }
+    }
+
+    fn render_history(&mut self, ui: &mut egui::Ui) {
+        if let Some((_, at)) = self.pending_delete {
+            if at.elapsed() > std::time::Duration::from_secs(4) {
+                self.pending_delete = None;
+            }
+        }
+        if self.delete_all_armed && self.delete_all_at.elapsed() > std::time::Duration::from_secs(5) {
+            self.delete_all_armed = false;
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.strong("History");
+            if ui.small_button("+ New").clicked() {
+                self.conversations.push(Conversation { state: Arc::new(Mutex::new(AgentState::default())), session_path: None });
+                self.selected = self.conversations.len() - 1;
+                self.pending_delete = None;
+            }
+            if ui.small_button("↻").on_hover_text("Reload history from disk (also picks up CLI runs)").clicked() {
+                self.reload_sessions();
+                self.last_refresh = std::time::Instant::now();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let armed = self.delete_all_armed;
+                let txt = if armed { "Sure?" } else { "Delete all" };
+                let col = if armed { egui::Color32::from_rgb(255, 90, 90) } else { egui::Color32::from_gray(190) };
+                if ui.add(egui::Button::new(egui::RichText::new(txt).color(col).size(11.5))).on_hover_text("Delete all recorded conversations").clicked() {
+                    if armed {
+                        self.delete_all();
+                    } else {
+                        self.delete_all_armed = true;
+                        self.delete_all_at = std::time::Instant::now();
+                    }
+                }
+            });
+        });
+        egui::CollapsingHeader::new("Group by")
+            .id_salt("group-by")
+            .default_open(true)
+            .show(ui, |ui| {
+                let mut changed = false;
+                changed |= ui.checkbox(&mut self.settings.group_month, "Month").changed();
+                changed |= ui.checkbox(&mut self.settings.group_week, "Week").changed();
+                changed |= ui.checkbox(&mut self.settings.group_weekday, "Weekday").changed();
+                changed |= ui.checkbox(&mut self.settings.group_day, "Day").changed();
+                if changed {
+                    self.settings.save();
+                }
+                ui.small("Checked dimensions nest in this order: Month › Week › Weekday › Day. Levels holding a single group are skipped automatically. None checked = flat list.");
+            });
+        ui.separator();
+
+        // Snapshot of list metadata (cloning strings keeps borrows simple while rendering).
+        let mut metas: Vec<ConvMeta> = self.conversations.iter().enumerate().map(|(i, c)| {
+            let st = c.state.lock().unwrap();
+            let mut title = if st.goal.trim().is_empty() { "(empty chat)".to_string() } else { st.short_goal() };
+            if st.source == "cli" {
+                title.push_str("  [CLI]");
+            }
+            let sub = if st.running { format!("working… step {}", st.step) } else { st.status.clone() };
+            let date = conv_date(&st);
+            let date_line = match &date {
+                Some(d) => format!(
+                    "{} {} {} {:02}:{:02}",
+                    WEEKDAY_SHORT[d.weekday_mon as usize], d.day, MONTH_SHORT[(d.month.max(1) - 1) as usize], d.hour, d.minute
+                ),
+                None => String::new(),
+            };
+            ConvMeta { idx: i, title, sub, running: st.running, started: st.started.clone(), date, date_line }
+        }).collect();
+        metas.sort_by(|a, b| match (a.started.is_empty(), b.started.is_empty()) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => b.started.cmp(&a.started).then(a.idx.cmp(&b.idx)),
+        });
+
+        let dims = self.group_dims();
+        let mut del: Option<usize> = None;
+        egui::ScrollArea::vertical().id_salt("conv-list").auto_shrink([false, false]).show(ui, |ui| {
+            let (undated, dated): (Vec<ConvMeta>, Vec<ConvMeta>) = metas.into_iter().partition(|m| m.date.is_none());
+            if !undated.is_empty() {
+                self.render_conv_list(ui, &undated, &mut del);
+            }
+            self.render_grouped(ui, dated, &dims, "", &mut del);
+        });
+        if let Some(i) = del {
+            self.delete_conversation(i);
+        }
+    }
+}
+
+fn transcribe(base_url: &str, api_key: &str, model: &str, wav: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(wav).map_err(|e| format!("cannot read wav: {e}"))?;
+    if bytes.len() < 200 {
+        return Err("recording empty".into());
+    }
+    let boundary = "----cheapskydiveboundary7e2a";
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n").as_bytes());
+    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+    body.extend_from_slice(&bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
+    let resp = ureq::post(&url)
+        .set("X-API-Key", api_key)
+        .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+        .timeout(std::time::Duration::from_secs(120))
+        .send_bytes(&body)
+        .map_err(|e| match e {
+            ureq::Error::Status(code, r) => format!("ASR HTTP {code}: {}", r.into_string().unwrap_or_default().chars().take(200).collect::<String>()),
+            e => format!("ASR request failed: {e}"),
+        })?;
+    let v: serde_json::Value = resp.into_json().map_err(|e| format!("ASR bad JSON: {e}"))?;
+    Ok(v["text"].as_str().unwrap_or("").to_string())
+}
+
+// ---------------------------------------------------------------- ui helpers
+
+fn line_color(kind: LineKind) -> egui::Color32 {
+    match kind {
+        LineKind::Goal => egui::Color32::from_rgb(240, 210, 80),
+        LineKind::Brain => egui::Color32::from_rgb(160, 180, 255),
+        LineKind::ToolCall => egui::Color32::from_rgb(120, 220, 240),
+        LineKind::ToolResult => egui::Color32::from_rgb(180, 200, 180),
+        LineKind::Eyes => egui::Color32::from_rgb(150, 160, 190),
+        LineKind::Error => egui::Color32::from_rgb(240, 90, 90),
+        LineKind::Done => egui::Color32::from_rgb(120, 230, 140),
+        LineKind::Blocked => egui::Color32::from_rgb(255, 160, 80),
+    }
+}
+
+fn pretty_args(args: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(args)
+        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_else(|_| args.to_string()))
+        .unwrap_or_else(|_| args.to_string())
+}
+
+fn fmt_dur(secs: f64) -> String {
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else {
+        format!("{}m {:02}s", (secs / 60.0).floor() as u64, (secs % 60.0).round() as u64)
+    }
+}
+
+// ---------------------------------------------------------------- history grouping
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GroupDim {
+    Month,
+    Week,
+    Weekday,
+    Day,
+}
+
+#[derive(Clone, Debug)]
+struct ConvDate {
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    weekday_mon: u32, // 0 = Monday .. 6 = Sunday
+    iso_year: i64,
+    iso_week: u32,
+    monday: (i64, u32, u32),
+    sunday: (i64, u32, u32),
+}
+
+const MONTH_NAMES: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const MONTH_SHORT: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAY_NAMES: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const WEEKDAY_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    // Howard Hinnant's days_from_civil (inverse of agent::epoch_to_utc)
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as i64;
+    let mp = if m > 2 { (m - 3) as i64 } else { (m + 9) as i64 };
+    let doy = (153 * mp + 2) / 5 + (d as i64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { (mp + 3) as u32 } else { (mp - 9) as u32 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn local_offset_secs() -> i64 {
+    use std::sync::OnceLock;
+    static OFF: OnceLock<i64> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let Ok(out) = std::process::Command::new("date").arg("+%z").output() else { return 0 };
+        let t = String::from_utf8_lossy(&out.stdout);
+        let t = t.trim();
+        let (sign, digits) = if let Some(r) = t.strip_prefix('-') {
+            (-1i64, r)
+        } else {
+            (1i64, t.strip_prefix('+').unwrap_or(t))
+        };
+        let hh: i64 = digits.get(0..2).and_then(|x| x.parse().ok()).unwrap_or(0);
+        let mm: i64 = digits.get(2..4).and_then(|x| x.parse().ok()).unwrap_or(0);
+        sign * (hh * 3600 + mm * 60)
+    })
+}
+
+fn conv_date(s: &AgentState) -> Option<ConvDate> {
+    let epoch: i64 = if s.started_epoch > 0 {
+        s.started_epoch as i64
+    } else {
+        // Parse the legacy "YYYYMMDD_HHMMSS" (UTC) stamp.
+        let t = &s.started;
+        if t.len() < 15 {
+            return None;
+        }
+        let y: i64 = t.get(0..4)?.parse().ok()?;
+        let mo: u32 = t.get(4..6)?.parse().ok()?;
+        let d: u32 = t.get(6..8)?.parse().ok()?;
+        let h: i64 = t.get(9..11)?.parse().ok()?;
+        let mi: i64 = t.get(11..13)?.parse().ok()?;
+        let se: i64 = t.get(13..15)?.parse().ok()?;
+        days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se
+    };
+    let local = epoch + local_offset_secs();
+    let days = local.div_euclid(86400);
+    let tod = local.rem_euclid(86400);
+    let (year, month, day) = civil_from_days(days);
+    let weekday_mon = ((days + 3).rem_euclid(7)) as u32; // 1970-01-01 was Thursday (=3)
+    let monday_days = days - weekday_mon as i64;
+    let thursday_days = monday_days + 3;
+    let (iso_year, _, _) = civil_from_days(thursday_days);
+    let jan1 = days_from_civil(iso_year, 1, 1);
+    let jan1_wd = ((jan1 + 3).rem_euclid(7)) as i64;
+    let first_thursday = jan1 + (3 - jan1_wd).rem_euclid(7);
+    let iso_week = ((thursday_days - first_thursday) / 7 + 1) as u32;
+    Some(ConvDate {
+        year,
+        month,
+        day,
+        hour: (tod / 3600) as u32,
+        minute: ((tod % 3600) / 60) as u32,
+        weekday_mon,
+        iso_year,
+        iso_week,
+        monday: civil_from_days(monday_days),
+        sunday: civil_from_days(monday_days + 6),
+    })
+}
+
+fn group_key(dim: GroupDim, d: &ConvDate) -> (String, String) {
+    match dim {
+        GroupDim::Month => (
+            format!("{:04}-{:02}", d.year, d.month),
+            format!("{} {}", MONTH_NAMES[(d.month.max(1) - 1) as usize], d.year),
+        ),
+        GroupDim::Week => {
+            let (my, mm, md) = d.monday;
+            let (sy, sm, sd) = d.sunday;
+            (
+                format!("{}-W{:02}", d.iso_year, d.iso_week),
+                format!(
+                    "{} · Week {} ({} {} – {})",
+                    d.iso_year, d.iso_week, md, MONTH_SHORT[(mm.max(1) - 1) as usize],
+                    if sy == my { format!("{sd} {}", MONTH_SHORT[(sm.max(1) - 1) as usize]) } else { format!("{sd} {} {}", MONTH_SHORT[(sm.max(1) - 1) as usize], sy) }
+                ),
+            )
+        }
+        GroupDim::Weekday => (
+            format!("{}", d.weekday_mon),
+            WEEKDAY_NAMES[d.weekday_mon as usize].to_string(),
+        ),
+        GroupDim::Day => (
+            format!("{:04}-{:02}-{:02}", d.year, d.month, d.day),
+            format!("{} {} {} {}", WEEKDAY_SHORT[d.weekday_mon as usize], d.day, MONTH_SHORT[(d.month.max(1) - 1) as usize], d.year),
+        ),
+    }
+}
+
+#[derive(Clone)]
+struct ConvMeta {
+    idx: usize,
+    title: String,
+    sub: String,
+    running: bool,
+    started: String,
+    date: Option<ConvDate>,
+    date_line: String,
+}
+
+/// Copy text to the system clipboard: egui's built-in copy plus an external
+/// wl-copy (Wayland) / xclip (X11) fallback so it also works when the egui
+/// clipboard feature is not compiled in. Best-effort, never panics.
+fn copy_text_to_clipboard(ctx: &egui::Context, text: &str) {
+    ctx.copy_text(text.to_string());
+    use std::io::Write as _;
+    for (prog, args) in [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+    ] {
+        let mut cmd = std::process::Command::new(prog);
+        cmd.args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if prog == "wl-copy" && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            // GUI may be launched under X11 (env -u WAYLAND_DISPLAY); wl-copy
+            // still needs a Wayland display to reach the compositor clipboard.
+            cmd.env("WAYLAND_DISPLAY", "wayland-0");
+        }
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut si) = child.stdin.take() {
+                let _ = si.write_all(text.as_bytes());
+            }
+            // wl-copy forks into the background once stdin reaches EOF, so
+            // waiting is short; only stop trying tools on real success.
+            if let Ok(status) = child.wait() {
+                if status.success() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Right-click menu with "Copy" for a piece of text (conversation bubbles etc.).
+fn add_copy_menu(resp: &egui::Response, text: &str) {
+    let owned = text.to_string();
+    resp.context_menu(move |ui| {
+        if ui.button("Copy").clicked() {
+            copy_text_to_clipboard(ui.ctx(), &owned);
+            ui.close_menu();
+        }
+    });
+}
+
+fn bubble(ui: &mut egui::Ui, text: &str, fill: egui::Color32, text_color: egui::Color32, right: bool) {
+    let max_w = (ui.available_width() * 0.72).max(200.0);
+    let mut label_resp: Option<egui::Response> = None;
+    if right {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            egui::Frame::none().fill(fill).rounding(10.0).inner_margin(10.0).show(ui, |ui| {
+                ui.set_max_width(max_w);
+                let r = ui.add(egui::Label::new(egui::RichText::new(text).color(text_color).size(13.5)).wrap().selectable(true));
+                label_resp = Some(r);
+            });
+        });
+    } else {
+        egui::Frame::none().fill(fill).rounding(10.0).inner_margin(10.0).show(ui, |ui| {
+            ui.set_max_width(max_w);
+            let r = ui.add(egui::Label::new(egui::RichText::new(text).color(text_color).size(13.5)).wrap().selectable(true));
+            label_resp = Some(r);
+        });
+    }
+    if let Some(r) = &label_resp {
+        add_copy_menu(r, text);
+    }
+    ui.add_space(4.0);
+}
+
+fn render_tool_details(ui: &mut egui::Ui, t: &ToolEvent) {
+    egui::Grid::new(format!("tool-grid-{}", t.id)).num_columns(2).show(ui, |ui| {
+        ui.strong("Used by");
+        ui.label(&t.agent);
+        ui.end_row();
+        ui.strong("Args");
+        ui.monospace(pretty_args(&t.args));
+        ui.end_row();
+        ui.strong("Duration");
+        ui.label(format!("{:.2}s {}", t.duration, if t.in_progress { "(running)" } else { "" }));
+        ui.end_row();
+        ui.strong("Tokens");
+        ui.label(format!(
+            "{} in / {} out · {:.4} CR (eyes part{})",
+            t.tokens_in, t.tokens_out, t.credits,
+            if t.tokens_in == 0 && t.tokens_out == 0 { " n/a" } else { "" }
+        ));
+        ui.end_row();
+    });
+    if !t.eyes.is_empty() {
+        ui.add_space(2.0);
+        ui.strong(format!("Eyes model steps ({} lines):", t.eyes.len()));
+        egui::ScrollArea::vertical().id_salt(format!("eyes-{}", t.id)).max_height(90.0).show(ui, |ui| {
+            for line in &t.eyes {
+                ui.monospace(egui::RichText::new(line).color(egui::Color32::from_rgb(160, 170, 200)).size(11.5));
+            }
+        });
+    }
+    if let Some(shot) = &t.screenshot {
+        ui.add_space(2.0);
+        ui.strong("Screenshot sent to VLM:");
+        if let Some(tex) = ui.ctx().skydive_texture(shot) {
+            let sz = tex.size_vec2();
+            let scale: f32 = (260.0 / sz.x).min(170.0 / sz.y);
+            ui.image(egui::load::SizedTexture::new(tex.id(), egui::vec2(sz.x * scale, sz.y * scale)));
+        } else {
+            ui.monospace(format!("cannot load {}", shot.display()));
+        }
+    }
+    ui.add_space(2.0);
+    ui.strong("Result:");
+    let result = if t.result.chars().count() > 1200 { format!("{}…", t.result.chars().take(1200).collect::<String>()) } else { t.result.clone() };
+    let r = ui.add(egui::Label::new(egui::RichText::new(result).monospace().size(11.5)).wrap().selectable(true));
+    add_copy_menu(&r, &t.result);
+}
+
+trait CtxExt {
+    fn skydive_texture(&self, path: &PathBuf) -> Option<egui::TextureHandle>;
+}
+
+impl CtxExt for egui::Context {
+    fn skydive_texture(&self, path: &PathBuf) -> Option<egui::TextureHandle> {
+        self.data_mut(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new(("tex", path)))).or_else(|| {
+            let im = image::open(path).ok()?;
+            let rgb = im.to_rgb8();
+            let (w, h) = rgb.dimensions();
+            let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for p in rgb.pixels() {
+                rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+            let cimg = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            let handle = self.load_texture(format!("shot-{}", path.display()), cimg, egui::TextureOptions::LINEAR);
+            self.data_mut(|d| d.insert_temp(egui::Id::new(("tex", path)), handle.clone()));
+            Some(handle)
+        })
+    }
+}
+
+// ---------------------------------------------------------------- app update
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_asr();
+        if self.last_refresh.elapsed() >= std::time::Duration::from_secs(2) {
+            self.last_refresh = std::time::Instant::now();
+            self.reload_sessions();
+        }
+        let snapshot = self.selected_state().lock().unwrap().clone();
+
+        // ---------------- top bar ----------------
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if let Some(tex) = &self.icon_tex {
+                    ui.add(egui::Image::new((tex.id(), egui::vec2(26.0, 26.0))));
+                }
+                ui.heading("Cheap Skydive");
+                ui.separator();
+                ui.label(format!("{}", if snapshot.running { format!("working… step {} — {}", snapshot.step, snapshot.status) } else if snapshot.goal.is_empty() { "new chat".to_string() } else { snapshot.status.clone() }));
+                ui.separator();
+                ui.small(format!(
+                    "this chat: {} in / {} out · {:.4} CR",
+                    snapshot.prompt_tokens, snapshot.completion_tokens, snapshot.credits
+                ));
+                {
+                    let mut tin = 0u64;
+                    let mut tout = 0u64;
+                    let mut tcr = 0.0;
+                    for c in self.conversations.iter() {
+                        let st = c.state.lock().unwrap();
+                        tin += st.prompt_tokens;
+                        tout += st.completion_tokens;
+                        tcr += st.credits;
+                    }
+                    ui.separator();
+                    ui.small(format!("session total: {} in / {} out · {:.4} CR", tin, tout, tcr));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(if self.settings_open { "Close settings" } else { "Settings" }).clicked() {
+                        self.settings_open = !self.settings_open;
+                    }
+                    if snapshot.running {
+                        if ui.button("Stop").clicked() {
+                            for c in self.conversations.iter() {
+                                let mut st = c.state.lock().unwrap();
+                                if st.running {
+                                    st.stop = true;
+                                    st.status = "stopping…".into();
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        });
+
+        // ---------------- left: history (groupable conversations) ----------------
+        egui::SidePanel::left("conversations").resizable(true).default_width(260.0).show(ctx, |ui| {
+            self.render_history(ui);
+        });
+
+        // ---------------- settings window ----------------
+        if self.settings_open {
+            let mut open = true;
+            egui::Window::new("Settings").open(&mut open).resizable(true).default_width(520.0).show(ctx, |ui| {
+                ui.strong("Provider: EVREN LLM gateway (OpenAI-compatible)");
+                ui.horizontal(|ui| {
+                    ui.label("Base URL:");
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.base_url).desired_width(380.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(format!("API key: {}", if self.api_key.is_empty() { "MISSING (~/.config/evren/keys.env)" } else { "ok (from ~/.config/evren/keys.env)" }));
+                    if ui.small_button("Reload models").clicked() {
+                        self.settings.fetch_models(&self.api_key);
+                    }
+                });
+                if !self.settings.models_error.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(240, 90, 90), &self.settings.models_error);
+                }
+                ui.separator();
+                let brain = self.settings.brain_models();
+                let vision = self.settings.vision_models();
+                let asr = self.settings.asr_models();
+                ui.horizontal(|ui| {
+                    ui.label("Conversation (brain) model:");
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.brain_model).desired_width(240.0));
+                    egui::ComboBox::from_id_salt("brain-model").selected_text("pick").show_ui(ui, |ui| {
+                        for m in &brain {
+                            if ui.selectable_label(&self.settings.brain_model == m, m).clicked() {
+                                self.settings.brain_model = m.clone();
+                            }
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Vision (VLM) model:");
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.eye_model).desired_width(240.0));
+                    egui::ComboBox::from_id_salt("vision-model").selected_text("pick").show_ui(ui, |ui| {
+                        for m in &vision {
+                            if ui.selectable_label(&self.settings.eye_model == m, m).clicked() {
+                                self.settings.eye_model = m.clone();
+                            }
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Dictation (ASR) model:");
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.asr_model).desired_width(240.0));
+                    egui::ComboBox::from_id_salt("asr-model").selected_text("pick").show_ui(ui, |ui| {
+                        for m in &asr {
+                            if ui.selectable_label(&self.settings.asr_model == m, m).clicked() {
+                                self.settings.asr_model = m.clone();
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                ui.strong("Vision locator knobs");
+                ui.horizontal(|ui| {
+                    ui.label("binary until:");
+                    ui.add(egui::DragValue::new(&mut self.settings.switch_side).range(50..=2000));
+                    ui.label("stop at:");
+                    ui.add(egui::DragValue::new(&mut self.settings.max_side).range(16..=400));
+                    ui.label("overlap:");
+                    ui.add(egui::DragValue::new(&mut self.settings.overlap).range(0.0..=0.5).speed(0.01));
+                    ui.label("upscale:");
+                    ui.add(egui::DragValue::new(&mut self.settings.upscale).range(0..=2048));
+                });
+                ui.separator();
+                if ui.button("Save settings").clicked() {
+                    self.settings.save();
+                }
+                ui.small("Models listed live from the gateway /models endpoint.");
+            });
+            if !open {
+                self.settings_open = false;
+            }
+        }
+
+        // ---------------- bottom: prompt bar ----------------
+        egui::TopBottomPanel::bottom("promptbar").show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let mic_label = if self.recorder.is_some() { "Stop & transcribe" } else if self.asr_busy { "transcribing…" } else { "Dictate" };
+                if ui.add_enabled(!self.asr_busy, egui::Button::new(mic_label)).clicked() {
+                    self.toggle_mic(ctx);
+                }
+                let edit = egui::TextEdit::multiline(&mut self.input)
+                    .hint_text("Message…  e.g. open Teams and say hi to Yunus Ayhan  (Enter = new line, Ctrl+Enter = send)")
+                    .desired_rows(2)
+                    .desired_width(ui.available_width() - 90.0);
+                let resp = ui.add(edit);
+                let send_combo = resp.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
+                if ui.add_enabled(!snapshot.running, egui::Button::new("Send")).clicked() || send_combo {
+                    self.send_prompt(ctx);
+                    resp.request_focus();
+                }
+            });
+            ui.add_space(2.0);
+            ui.small(format!("brain: {} · eyes: {} · dictation: {}", self.settings.brain_model, self.settings.eye_model, self.settings.asr_model));
+            ui.add_space(4.0);
+        });
+
+        // ---------------- center: chat thread ----------------
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt(("chat", self.selected)).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                if snapshot.goal.is_empty() && snapshot.lines.is_empty() {
+                    ui.add_space(40.0);
+                    ui.vertical_centered(|ui| {
+                        ui.heading("What should I do?");
+                        ui.label("Type a request below (or dictate it). While it works, the background steps are shown between your message and the answer.");
+                    });
+                }
+                if !snapshot.goal.is_empty() {
+                    ui.add_space(6.0);
+                    bubble(ui, &snapshot.goal, egui::Color32::from_rgb(37, 99, 235), egui::Color32::WHITE, true);
+                }
+                // --- activity (plan, thoughts, tools) ---
+                if !snapshot.lines.is_empty() {
+                    let thoughts: Vec<&str> = snapshot.lines.iter().filter(|l| l.kind == LineKind::Brain).map(|l| l.text.as_str()).collect();
+                    let errors: Vec<&str> = snapshot.lines.iter().filter(|l| l.kind == LineKind::Error).map(|l| l.text.as_str()).collect();
+                    let done_text: Vec<&str> = snapshot.lines.iter().filter(|l| l.kind == LineKind::Done).map(|l| l.text.as_str()).collect();
+                    let header = format!(
+                        "⚙ Background actions — {} tools · {} thoughts · {} in / {} out tokens · {:.4} CR · took {}{}",
+                        snapshot.tools.len(),
+                        thoughts.len(),
+                        snapshot.prompt_tokens,
+                        snapshot.completion_tokens,
+                        snapshot.credits,
+                        if snapshot.elapsed_secs > 0.0 { fmt_dur(snapshot.elapsed_secs) } else { "…".into() },
+                        if snapshot.running { format!(" · working step {}", snapshot.step) } else if !done_text.is_empty() { " · finished".into() } else if snapshot.status.contains("blocked") { " · blocked".into() } else { " · stopped".into() }
+                    );
+                    let mut head = egui::CollapsingHeader::new(egui::RichText::new(header).size(12.5));
+                    head = head.id_salt(("activity", self.selected));
+                    if snapshot.running {
+                        head = head.open(Some(true));
+                    }
+                    head.show(ui, |ui| {
+                        if snapshot.running {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(&snapshot.status);
+                            });
+                        }
+                        if !thoughts.is_empty() {
+                            egui::CollapsingHeader::new(format!("Thoughts ({}) — not part of the conversation", thoughts.len()))
+                                .id_salt(("thoughts", self.selected))
+                                .show(ui, |ui| {
+                                    for t in &thoughts {
+                                        let r = ui.add(egui::Label::new(egui::RichText::new(*t).color(line_color(LineKind::Brain)).size(12.0)).wrap().selectable(true));
+                                        add_copy_menu(&r, t);
+                                    }
+                                });
+                        }
+                        ui.add_space(2.0);
+                        for t in snapshot.tools.iter() {
+                            let status = if t.in_progress { "⏳" } else if t.ok { "✓" } else { "✗" };
+                            let short_args: String = if t.args.chars().count() > 70 { format!("{}…", t.args.chars().take(70).collect::<String>()) } else { t.args.clone() };
+                            let hdr = format!(
+                                "#{} {} {}({}) · {} · {:.1}s{}",
+                                t.id, status, t.name, short_args, t.agent, t.duration,
+                                if t.eyes.is_empty() { String::new() } else { format!(" · {} eyes steps", t.eyes.len()) }
+                            );
+                            egui::CollapsingHeader::new(egui::RichText::new(hdr).monospace().size(12.0))
+                                .id_salt(("tool", self.selected, t.id))
+                                .show(ui, |ui| {
+                                    render_tool_details(ui, t);
+                                });
+                        }
+                        for e in &errors {
+                            ui.colored_label(line_color(LineKind::Error), *e);
+                        }
+                    });
+                }
+                // --- final assistant answer bubble ---
+                for l in snapshot.lines.iter().filter(|l| l.kind == LineKind::Done) {
+                    let txt = l.text.strip_prefix("DONE: ").unwrap_or(&l.text);
+                    bubble(ui, txt, egui::Color32::from_rgb(40, 44, 52), egui::Color32::from_gray(235), false);
+                }
+                for l in snapshot.lines.iter().filter(|l| l.kind == LineKind::Blocked) {
+                    let txt = l.text.strip_prefix("BLOCKED: ").unwrap_or(&l.text);
+                    let full = format!("Task could not be completed — report:\n{}", txt);
+                    bubble(ui, &full, egui::Color32::from_rgb(90, 52, 24), egui::Color32::from_rgb(255, 210, 160), false);
+                }
+                if !snapshot.lines.is_empty() && snapshot.elapsed_secs > 0.0 {
+                    ui.small(format!(
+                        "took {} · {} tools · {} in / {} out tokens · {:.4} CR",
+                        fmt_dur(snapshot.elapsed_secs), snapshot.tools.len(), snapshot.prompt_tokens, snapshot.completion_tokens, snapshot.credits
+                    ));
+                    ui.add_space(4.0);
+                }
+                ui.add_space(8.0);
+            });
+        });
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 {
+        match args[1].as_str() {
+            "--help" | "-h" | "help" => {
+                print!("{VERSION_HELP}");
+                std::process::exit(0);
+            }
+            "--version" | "-V" | "version" => {
+                println!("Cheap Skydive {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "locate-image" => std::process::exit(cli_locate(&args)),
+            "run" | "agent" => std::process::exit(cli_run(&args)),
+            "sessions" => std::process::exit(cli_sessions(&args)),
+            other if other.starts_with('-') => {
+                eprintln!("unknown option {other:?} (try --help)");
+                std::process::exit(2);
+            }
+            other => {
+                eprintln!("unknown command {other:?} — did you mean: cheap-skydive run \"{other} ...\"? (try --help)");
+                std::process::exit(2);
+            }
+        }
+    }
+    paths::ensure_dirs();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1320.0, 900.0])
+        .with_title("Cheap Skydive");
+    if let Ok(im) = image::load_from_memory(include_bytes!("../assets/cheap-skydive-256.png")) {
+        let rgba = im.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        viewport = viewport.with_icon(egui::IconData { rgba: rgba.into_raw(), width: w, height: h });
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native("Cheap Skydive", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
