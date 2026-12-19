@@ -31,8 +31,8 @@ fn load_api_key() -> String {
     String::new()
 }
 
-fn load_api_key_for(provider: &str) -> String {
-    let names: &[&str] = match provider {
+fn provider_key_names(provider: &str) -> &'static [&'static str] {
+    match provider {
         "openai" => &["OPENAI_API_KEY"],
         "anthropic" => &["ANTHROPIC_API_KEY"],
         "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
@@ -40,7 +40,41 @@ fn load_api_key_for(provider: &str) -> String {
         "azure" => &["AZURE_OPENAI_API_KEY"],
         "ollama" | "lmstudio" => &[],
         _ => &["EVREN_LLM_API_KEY"],
-    };
+    }
+}
+
+/// Parse simple KEY=VALUE / export KEY=VALUE lines (no shell evaluation;
+/// values with $(, backticks or ${ are skipped). Used for keys.env and the
+/// ~/.bashrc.user fallback (desktop-launched GUI never sources bashrc).
+fn read_key_from_file(path: &Path, names: &[&str]) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if !names.contains(&k.trim()) {
+            continue;
+        }
+        let mut v = v.trim();
+        if !(v.starts_with('"') || v.starts_with('\'')) {
+            if let Some(i) = v.find(" #") {
+                v = v[..i].trim_end();
+            }
+        }
+        let v = v.trim_matches(|c| c == '"' || c == '\'').trim();
+        if v.is_empty() || v.contains("$(") || v.contains('`') || v.contains("${") {
+            continue;
+        }
+        return Some(v.to_string());
+    }
+    None
+}
+
+fn load_api_key_for(provider: &str) -> String {
+    let names = provider_key_names(provider);
     for n in names {
         if let Ok(v) = std::env::var(n) {
             let v = v.trim();
@@ -50,21 +84,12 @@ fn load_api_key_for(provider: &str) -> String {
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        if let Ok(content) = std::fs::read_to_string(Path::new(&home).join(".config/evren/keys.env")) {
-            let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-            for line in content.lines() {
-                let line = line.trim();
-                if let Some((k, v)) = line.split_once('=') {
-                    map.insert(k.trim().to_string(), v.trim().trim_matches('"').trim_matches('\'').to_string());
-                }
-            }
-            for n in names {
-                if let Some(v) = map.get(*n) {
-                    if !v.is_empty() {
-                        return v.clone();
-                    }
-                }
-            }
+        let home = PathBuf::from(home);
+        if let Some(v) = read_key_from_file(&home.join(".config/evren/keys.env"), names) {
+            return v;
+        }
+        if let Some(v) = read_key_from_file(&home.join(".bashrc.user"), names) {
+            return v;
         }
     }
     if matches!(provider, "evren" | "kiro" | "custom" | "") {
@@ -81,7 +106,9 @@ fn resolve_endpoints(settings: &Settings, api_key: &str) -> (String, String, Str
         return (EVREN_BASE.into(), "x-api-key".into(), ek.clone(), EVREN_BASE.into(), ek, "x-api-key".into(), true);
     }
     let auth = settings.effective_auth();
-    let (tts_base, tts_key, tts_auth) = if settings.preset_supports_tts() {
+    let (tts_base, tts_key, tts_auth) = if settings.preset_supports_tts()
+        && settings.tts_models().iter().any(|m| m == &settings.tts_model)
+    {
         (settings.base_url.clone(), api_key.to_string(), auth.clone())
     } else {
         (EVREN_BASE.into(), load_api_key_for("evren"), "x-api-key".into())
@@ -115,7 +142,11 @@ const PROVIDER_PRESETS: &[(&str, &str, &str, &str, bool)] = &[
     ("custom", "Custom URL", "", "x-api-key", true),
 ];
 
-#[derive(Clone, Deserialize, Serialize)]
+fn preset(id: &str) -> Option<(&'static str, &'static str, &'static str, &'static str, bool)> {
+    PROVIDER_PRESETS.iter().find(|p| p.0 == id).copied()
+}
+
+#[derive(Deserialize, Serialize)]
 struct Settings {
     base_url: String,
     brain_model: String,
@@ -143,6 +174,12 @@ struct Settings {
     models: Vec<ModelInfo>,
     #[serde(skip)]
     models_error: String,
+    #[serde(skip)]
+    models_rx: Option<std::sync::mpsc::Receiver<Result<Vec<ModelInfo>, String>>>,
+    #[serde(skip)]
+    models_loading: bool,
+    #[serde(skip)]
+    last_fetch_base: String,
 }
 
 fn default_tts_model() -> String {
@@ -173,8 +210,70 @@ impl Default for Settings {
             group_day: true,
             models: Vec::new(),
             models_error: String::new(),
+            models_rx: None,
+            models_loading: false,
+            last_fetch_base: String::new(),
         }
     }
+}
+
+fn fix_selection(current: &mut String, list: &[String], default: &str) {
+    if list.is_empty() {
+        return;
+    }
+    if current.is_empty() || !list.iter().any(|m| m == current) {
+        *current = if list.iter().any(|m| m == default) { default.to_string() } else { list[0].clone() };
+    }
+}
+
+fn fetch_models_blocking(base_url: &str, auth_style: &str, api_key: &str) -> Result<Vec<ModelInfo>, String> {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(15))
+        .build();
+    let req = locate::apply_auth(agent.get(&url), auth_style, api_key);
+    let resp = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            let snippet: String = body.chars().take(200).collect();
+            return Err(match code {
+                401 | 403 => format!("Auth rejected (HTTP {code}) — check the API key. {snippet}"),
+                404 => format!("HTTP 404 at {url} — check base URL (needs /v1 or equivalent)."),
+                _ => format!("HTTP {code}: {snippet}"),
+            });
+        }
+        Err(ureq::Error::Transport(t)) => {
+            return Err(format!("Connection failed: {t} — is the provider reachable? (local providers: is the server running?)"));
+        }
+    };
+    let v: serde_json::Value = resp.into_json().map_err(|e| format!("Invalid JSON from /models: {e}"))?;
+    let mut out = Vec::new();
+    for m in v["data"].as_array().cloned().unwrap_or_default() {
+        let id = m["id"].as_str().unwrap_or("").to_string();
+        if id.is_empty() || id == "auto" {
+            continue;
+        }
+        let caps = &m["capabilities"];
+        let mods: Vec<String> = m["modalities"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let id_lower = id.to_lowercase();
+        let tts = id_lower.contains("tts") || id_lower.contains("vox") || id_lower.contains("speech")
+            || (mods.iter().any(|x| x == "audio") && !id_lower.contains("asr") && !id_lower.contains("whisper") && !id_lower.contains("transcribe"));
+        out.push(ModelInfo {
+            id,
+            tools: caps["tools"].as_bool().unwrap_or(false),
+            vision: caps["vision"].as_bool().unwrap_or(false) || mods.iter().any(|x| x == "image"),
+            audio: mods.iter().any(|x| x == "audio") && !tts,
+            tts,
+            thinking: caps["thinking"].as_bool().unwrap_or(false),
+        });
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(out)
 }
 
 impl Settings {
@@ -197,6 +296,7 @@ impl Settings {
         if s.tts_model.is_empty() {
             s.tts_model = "voxcpm2".into();
         }
+        s.repair_after_load();
         if !api_key.is_empty() {
             s.fetch_models(api_key);
         }
@@ -209,48 +309,143 @@ impl Settings {
         }
         let _ = serde_json::to_string_pretty(self).map(|t| std::fs::write(&path, t));
     }
-    fn fetch_models(&mut self, api_key: &str) {
+    fn fetch_models(&mut self, _api_key: &str) {
+        self.request_models();
+    }
+
+    pub fn request_models(&mut self) {
+        self.models_rx = None;
+        self.models_loading = false;
+        self.models.clear();
         self.models_error.clear();
-        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        if self.provider == "kiro" {
+            self.models = vec![ModelInfo { id: "kiro-agent".into(), tools: true, vision: false, audio: false, tts: false, thinking: true }];
+            self.revalidate_selections();
+            return;
+        }
+        let api_key = load_api_key_for(&self.provider);
+        let local = matches!(self.provider.as_str(), "ollama" | "lmstudio");
+        if api_key.is_empty() && !local {
+            let names = provider_key_names(&self.provider).join(" or ");
+            let label = preset(&self.provider).map(|p| p.1).unwrap_or(self.provider.as_str());
+            self.models_error = format!("No API key configured for {label}. Set {names} in the environment or ~/.config/evren/keys.env (or ~/.bashrc.user), then press Reload.");
+            self.revalidate_selections();
+            return;
+        }
+        let base = self.base_url.trim().trim_end_matches('/').to_string();
+        if base.is_empty() || base.contains("YOUR-RESOURCE") {
+            self.models_error = "Set the provider base URL first (replace YOUR-RESOURCE for Azure).".into();
+            return;
+        }
         let auth = self.effective_auth();
-        let resp = ureq::get(&url)
-            .set(locate::auth_header_name(&auth), &locate::auth_header_value(&auth, api_key))
-            .timeout(std::time::Duration::from_secs(20))
-            .call();
-        match resp {
-            Ok(r) => match r.into_json::<serde_json::Value>() {
-                Ok(v) => {
-                    let mut out = Vec::new();
-                    for m in v["data"].as_array().cloned().unwrap_or_default() {
-                        let id = m["id"].as_str().unwrap_or("").to_string();
-                        if id.is_empty() || id == "auto" {
-                            continue;
-                        }
-                        let caps = &m["capabilities"];
-                        let mods: Vec<String> = m["modalities"]
-                            .as_array()
-                            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                            .unwrap_or_default();
-                        let id_lower = id.to_lowercase();
-                        let tts = id_lower.contains("tts") || id_lower.contains("vox") || id_lower.contains("speech")
-                            || (mods.iter().any(|x| x == "audio") && !id_lower.contains("asr") && !id_lower.contains("whisper") && !id_lower.contains("transcribe"));
-                        out.push(ModelInfo {
-                            id,
-                            tools: caps["tools"].as_bool().unwrap_or(false),
-                            vision: caps["vision"].as_bool().unwrap_or(false) || mods.iter().any(|x| x == "image"),
-                            audio: mods.iter().any(|x| x == "audio") && !tts,
-                            tts,
-                            thinking: caps["thinking"].as_bool().unwrap_or(false),
-                        });
+        let key = if api_key.is_empty() { "local".to_string() } else { api_key };
+        self.last_fetch_base = base.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.models_rx = Some(rx);
+        self.models_loading = true;
+        std::thread::spawn(move || {
+            let _ = tx.send(fetch_models_blocking(&base, &auth, &key));
+        });
+    }
+
+    pub fn poll_models(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.models_rx.take() else { return };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.models_loading = false;
+                match result {
+                    Ok(list) if list.is_empty() => {
+                        self.models_error = "Provider returned an empty model list.".into();
                     }
-                    out.sort_by(|a, b| a.id.cmp(&b.id));
-                    self.models = out;
+                    Ok(list) => {
+                        self.models = list;
+                        self.models_error.clear();
+                    }
+                    Err(e) => {
+                        self.models_error = e;
+                    }
                 }
-                Err(e) => self.models_error = format!("bad model list JSON: {e}"),
-            },
-            Err(e) => self.models_error = format!("cannot fetch models: {e}"),
+                self.revalidate_selections();
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.models_rx = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.models_loading = false;
+                self.models_error = "Model fetch worker died unexpectedly.".into();
+            }
         }
     }
+
+    pub fn revalidate_selections(&mut self) {
+        if self.provider == "kiro" {
+            if self.brain_model.is_empty() {
+                self.brain_model = "kiro-agent".into();
+            }
+            return;
+        }
+        if self.brain_model == "kiro-agent" {
+            self.brain_model.clear();
+        }
+        let brain = self.brain_models();
+        let eye = self.vision_models();
+        let asr = self.asr_models();
+        let tts = self.tts_models();
+        fix_selection(&mut self.brain_model, &brain, "qwen3.8-flash-next");
+        fix_selection(&mut self.eye_model, &eye, "qwen3-vl-30b");
+        fix_selection(&mut self.asr_model, &asr, "qwen3-asr-1.7b");
+        fix_selection(&mut self.tts_model, &tts, "voxcpm2");
+    }
+
+    pub fn repair_after_load(&mut self) {
+        if preset(&self.provider).is_none() {
+            self.provider = "custom".into();
+        }
+        if self.provider != "kiro" && self.brain_model == "kiro-agent" {
+            self.brain_model.clear();
+        }
+        if self.provider == "kiro" && self.brain_model.is_empty() {
+            self.brain_model = "kiro-agent".into();
+        }
+        let (preset_base, preset_auth) = preset(&self.provider).map(|p| (p.2, p.3)).unwrap_or(("", "x-api-key"));
+        match self.provider.as_str() {
+            "custom" | "kiro" => {}
+            "azure" => {
+                if self.base_url.trim().is_empty() {
+                    self.base_url = preset_base.to_string();
+                }
+            }
+            _ => {
+                let stale = PROVIDER_PRESETS.iter().any(|o| o.0 != self.provider && !o.2.is_empty() && self.base_url == o.2);
+                if self.base_url.trim().is_empty() || stale {
+                    self.base_url = preset_base.to_string();
+                }
+            }
+        }
+        let valid_auth = matches!(self.auth_style.as_str(), "x-api-key" | "bearer" | "anthropic" | "api-key" | "kiro");
+        if self.provider == "custom" {
+            if !valid_auth {
+                self.auth_style = "x-api-key".into();
+            }
+        } else if self.auth_style != preset_auth {
+            self.auth_style = preset_auth.to_string();
+        }
+        if self.brain_model.is_empty() && self.provider != "kiro" {
+            self.brain_model = "qwen3.8-flash-next".into();
+        }
+        if self.eye_model.is_empty() {
+            self.eye_model = "qwen3-vl-30b".into();
+        }
+        if self.asr_model.is_empty() {
+            self.asr_model = "qwen3-asr-1.7b".into();
+        }
+        if self.tts_model.is_empty() {
+            self.tts_model = "voxcpm2".into();
+        }
+    }
+
     fn effective_auth(&self) -> String {
         if self.provider == "custom" {
             if self.auth_style.is_empty() { "x-api-key".into() } else { self.auth_style.clone() }
@@ -436,9 +631,6 @@ fn cli_run(args: &[String]) -> i32 {
     paths::ensure_dirs();
     let mut settings = Settings::load("");
     let api_key = load_api_key_for(&settings.provider);
-    if !api_key.is_empty() {
-        settings.fetch_models(&api_key);
-    }
     let (base_url, auth_style, cfg_key, tts_base_url, tts_api_key, tts_auth_style, kiro_brain) =
         resolve_endpoints(&settings, &api_key);
     let mut cfg = AgentConfig {
@@ -638,9 +830,8 @@ impl App {
         paths::ensure_dirs();
         let mut settings = Settings::load("");
         let api_key = load_api_key_for(&settings.provider);
-        if !api_key.is_empty() {
-            settings.fetch_models(&api_key);
-        }
+        settings.request_models();
+        settings.save();
         // App emblem shown in the top bar (same PNG the desktop icon is built from).
         let icon_tex = image::load_from_memory(include_bytes!("../assets/cheap-skydive-256.png")).ok().map(|im| {
             let rgb = im.to_rgb8();
@@ -1535,6 +1726,7 @@ impl CtxExt for egui::Context {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_asr();
+        self.settings.poll_models(ctx);
         if self.last_refresh.elapsed() >= std::time::Duration::from_secs(2) {
             self.last_refresh = std::time::Instant::now();
             self.reload_sessions();
@@ -1613,14 +1805,8 @@ impl eframe::App for App {
                                     self.settings.brain_model = "kiro-agent".to_string();
                                 }
                                 self.settings.auth_style = auth.to_string();
-                                self.settings.models.clear();
-                                self.settings.models_error.clear();
                                 self.api_key = load_api_key_for(id);
-                                if *id != "kiro" && (!self.api_key.is_empty() || matches!(*id, "ollama" | "lmstudio")) {
-                                    self.settings.fetch_models(&self.api_key);
-                                } else if *id != "kiro" {
-                                    self.settings.models_error = format!("No API key configured for {label} — set its env var in ~/.config/evren/keys.env; model list will populate on Reload. (Showing no models instead of another provider's stale list.)");
-                                }
+                                self.settings.request_models();
                                 self.settings.save();
                             }
                         }
@@ -1632,9 +1818,7 @@ impl eframe::App for App {
                         let resp = ui.add(egui::TextEdit::singleline(&mut self.settings.base_url).desired_width(380.0));
                         if resp.lost_focus() {
                             self.api_key = load_api_key_for(&self.settings.provider);
-                            self.settings.models.clear();
-                            self.settings.models_error.clear();
-                            self.settings.fetch_models(&self.api_key);
+                            self.settings.request_models();
                         }
                     });
                 }
@@ -1645,8 +1829,7 @@ impl eframe::App for App {
                             for a in ["x-api-key", "bearer", "api-key", "anthropic"] {
                                 if ui.selectable_label(self.settings.auth_style == a, a).clicked() {
                                     self.settings.auth_style = a.to_string();
-                                    self.settings.models.clear();
-                                    self.settings.fetch_models(&self.api_key);
+                                    self.settings.request_models();
                                 }
                             }
                         });
@@ -1657,10 +1840,16 @@ impl eframe::App for App {
                 }
                 ui.horizontal(|ui| {
                     ui.label(format!("API key: {}", if self.api_key.is_empty() { "MISSING (~/.config/evren/keys.env)" } else { "ok (from ~/.config/evren/keys.env)" }));
-                    if ui.small_button("Reload models").clicked() {
-                        self.settings.fetch_models(&self.api_key);
+                    if ui.add_enabled(!self.settings.models_loading, egui::Button::new("Reload models")).clicked() {
+                        self.settings.request_models();
                     }
                 });
+                if self.settings.models_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Fetching models…");
+                    });
+                }
                 if !self.settings.models_error.is_empty() {
                     ui.colored_label(egui::Color32::from_rgb(240, 90, 90), &self.settings.models_error);
                 }

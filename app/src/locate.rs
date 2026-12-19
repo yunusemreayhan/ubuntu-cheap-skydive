@@ -44,6 +44,19 @@ pub fn auth_header_value(style: &str, key: &str) -> String {
     }
 }
 
+pub fn apply_auth(req: ureq::Request, style: &str, key: &str) -> ureq::Request {
+    match style {
+        "bearer" => req.set("Authorization", &format!("Bearer {}", if key.is_empty() { "ollama" } else { key })),
+        "anthropic" => req
+            .set("x-api-key", key)
+            .set("Authorization", &format!("Bearer {key}"))
+            .set("anthropic-version", "2023-06-01"),
+        "api-key" => req.set("api-key", key),
+        "kiro" => req,
+        _ => req.set("X-API-Key", key),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TraceEntry {
     pub phase: String,

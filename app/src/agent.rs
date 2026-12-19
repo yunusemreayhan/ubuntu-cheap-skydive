@@ -258,6 +258,104 @@ Brain model: {}. Vision model: {}. Max steps: {}.",
 /// Returns an OpenAI-shaped response with plain-text content and no tool
 /// calls — the agent loop then treats it as a text reply, so desktop tools
 /// are not driven in this mode (eyes/TTS/ASR still use the HTTP provider).
+const CHEAPSKYDIVE_AGENT_JSON: &str = r##"{
+  "name": "cheapskydive",
+  "description": "Minimal text-only reasoning brain for the Cheap Skydive desktop agent. No tools, no file or shell access.",
+  "prompt": "You are the text reasoning brain of a desktop automation assistant. You receive a flattened conversation transcript and reply with the assistant's next message only. Rules: be concise (1-4 sentences unless detail is requested); never call tools; never read, write, or execute anything; never emit tool-call markup, [tool] lines, action summaries, or planning preamble; if an image is referenced, rely only on its textual description in the transcript. Output plain text only.",
+  "model": null,
+  "tools": [],
+  "allowedTools": [],
+  "resources": [],
+  "toolsSettings": {},
+  "hooks": {},
+  "useLegacyMcpJson": false
+}"##;
+
+/// Provision the lean cheapskydive kiro agent profile if missing (never overwrites).
+fn ensure_kiro_agent() -> Result<std::path::PathBuf, String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+    let dir = std::path::PathBuf::from(home).join(".kiro/agents");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("cheapskydive.json");
+    if !path.exists() {
+        std::fs::write(&path, CHEAPSKYDIVE_AGENT_JSON).map_err(|e| e.to_string())?;
+    }
+    Ok(path)
+}
+
+/// Resolve the kiro-cli binary (desktop-launched GUI may have a minimal PATH).
+fn kiro_cli_bin() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("KIRO_CLI_PATH") {
+        if !p.is_empty() {
+            return p.into();
+        }
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(':') {
+            let c = std::path::Path::new(dir).join("kiro-cli");
+            if c.is_file() {
+                return c;
+            }
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    for c in [format!("{home}/.local/bin/kiro-cli"), "/usr/local/bin/kiro-cli".to_string()] {
+        let p = std::path::PathBuf::from(c);
+        if p.is_file() {
+            return p;
+        }
+    }
+    "kiro-cli".into()
+}
+
+fn clamp_prompt(p: &str) -> String {
+    const MAX: usize = 24_000;
+    if p.len() <= MAX {
+        return p.to_string();
+    }
+    let mut start = p.len() - MAX;
+    while !p.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("[earlier transcript truncated]\n{}", &p[start..])
+}
+
+fn clean_kiro_output(raw: &str) -> String {
+    let mut clean = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for cc in chars.by_ref() {
+                    if cc.is_ascii_alphabetic() || cc == '~' {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        clean.push(c);
+    }
+    let mut lines: Vec<&str> = clean
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            !(t.starts_with('[') || t.starts_with('⏺') || t.starts_with('●'))
+        })
+        .collect();
+    let tail_start = lines.len().saturating_sub(6);
+    if let Some(rel) = lines[tail_start..].iter().rposition(|l| {
+        let t = l.trim();
+        t == "Summary" || t.starts_with("Summary:")
+    }) {
+        lines.truncate(tail_start + rel);
+    }
+    lines.join("\n").trim().to_string()
+}
+
+/// Brain via local kiro-cli subprocess (non-interactive, lean cheapskydive
+/// agent profile, no trusted tools). Returns plain-text content, no tool calls.
 fn kiro_chat(cfg: &AgentConfig, messages: &[Value]) -> Result<(Value, f64), String> {
     let mut prompt = String::new();
     for m in messages {
@@ -273,43 +371,41 @@ fn kiro_chat(cfg: &AgentConfig, messages: &[Value]) -> Result<(Value, f64), Stri
         }
     }
     prompt.push_str("Respond to the last message above concisely as plain text.");
+    let prompt = clamp_prompt(&prompt);
+    let bin = kiro_cli_bin();
+    let bin_str = bin.to_string_lossy().into_owned();
+    let agent_path = ensure_kiro_agent().unwrap_or_default();
+    let brain_model = cfg.brain_model.clone();
+    let run_once = |agent_arg: &str| -> Result<String, String> {
+        let mut cmd = std::process::Command::new("timeout");
+        cmd.args(["150", &bin_str, "chat", "--no-interactive", "--trust-tools=", "--agent", agent_arg]);
+        if !brain_model.is_empty() && brain_model != "kiro-agent" {
+            cmd.arg("--model").arg(&brain_model);
+        }
+        cmd.arg(&prompt).stdin(std::process::Stdio::null());
+        let out = cmd.output().map_err(|e| format!("kiro-cli spawn failed: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            return Err(format!("kiro-cli exited {}: {}", out.status.code().unwrap_or(-1), err.chars().take(300).collect::<String>()));
+        }
+        Ok(clean_kiro_output(&String::from_utf8_lossy(&out.stdout)))
+    };
     let t0 = std::time::Instant::now();
-    let mut cmd = std::process::Command::new("timeout");
-    cmd.args(["180", "kiro-cli", "chat", "--no-interactive", "--trust-tools="]);
-    if !cfg.brain_model.is_empty() && cfg.brain_model != "kiro-agent" {
-        cmd.arg("--model").arg(&cfg.brain_model);
-    }
-    cmd.arg(&prompt).stderr(std::process::Stdio::null());
-    let out = cmd.output().map_err(|e| format!("kiro-cli failed to run: {e}"))?;
-    let dt = t0.elapsed().as_secs_f64();
-    // strip ANSI escapes, status lines ([tool]/[sandbox]...) and Summary trailer
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let mut clean = String::new();
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for cc in chars.by_ref() {
-                    if cc.is_ascii_alphabetic() { break; }
-                }
-                continue;
+    let text = match run_once("cheapskydive") {
+        Ok(t) => t,
+        Err(e) => {
+            let low = e.to_lowercase();
+            if low.contains("agent") && low.contains("not") && !agent_path.as_os_str().is_empty() {
+                run_once(&agent_path.display().to_string())?
+            } else {
+                return Err(e);
             }
         }
-        clean.push(c);
+    };
+    if text.is_empty() {
+        return Err("kiro-cli returned no usable text".into());
     }
-    let mut content_lines: Vec<&str> = Vec::new();
-    for line in clean.lines() {
-        let t = line.trim();
-        if t.starts_with('[') { continue; }
-        if t.starts_with("Summary:") { break; }
-        content_lines.push(line);
-    }
-    let content = content_lines.join("\n").trim().to_string();
-    if content.is_empty() {
-        return Err(format!("kiro-cli returned no text (exit {})", out.status.code().unwrap_or(-1)));
-    }
-    Ok((json!({"choices": [{"message": {"content": content}}], "usage": {"prompt_tokens": 0, "completion_tokens": 0}}), dt))
+    Ok((json!({"choices": [{"message": {"content": text}}], "usage": {"prompt_tokens": 0, "completion_tokens": 0}}), t0.elapsed().as_secs_f64()))
 }
 
 fn chat(cfg: &AgentConfig, messages: &mut Vec<Value>, tools: &Value) -> Result<(Value, f64), String> {
@@ -326,9 +422,7 @@ fn chat(cfg: &AgentConfig, messages: &mut Vec<Value>, tools: &Value) -> Result<(
     });
     let url = format!("{}/chat/completions", cfg.base_url);
     let t0 = std::time::Instant::now();
-    let resp = ureq::post(&url)
-        .set(locate::auth_header_name(&cfg.auth_style), &locate::auth_header_value(&cfg.auth_style, &cfg.api_key))
-        .set("Content-Type", "application/json")
+    let resp = locate::apply_auth(ureq::post(&url).set("Content-Type", "application/json"), &cfg.auth_style, &cfg.api_key)
         .timeout(std::time::Duration::from_secs(180))
         .send_json(body)
         .map_err(|e| match e {
@@ -354,9 +448,7 @@ fn speak_text(cfg: &AgentConfig, text: &str) -> bool {
     };
     let url = format!("{}/audio/speech", tts_base.trim_end_matches('/'));
     let body = json!({"model": tts_model, "input": text, "voice": "default", "response_format": "wav"});
-    let resp = ureq::post(&url)
-        .set(locate::auth_header_name(&tts_style), &locate::auth_header_value(&tts_style, &tts_key))
-        .set("Content-Type", "application/json")
+    let resp = locate::apply_auth(ureq::post(&url).set("Content-Type", "application/json"), &tts_style, &tts_key)
         .timeout(std::time::Duration::from_secs(60))
         .send_json(body);
     let mut resp = match resp { Ok(r) => r, Err(_) => return false };
@@ -1021,9 +1113,7 @@ pub fn spawn_agent(
             });
             let url = format!("{}/chat/completions", cfg.base_url);
             let plan_t0 = std::time::Instant::now();
-            match ureq::post(&url)
-                .set(locate::auth_header_name(&cfg.auth_style), &locate::auth_header_value(&cfg.auth_style, &cfg.api_key))
-                .set("Content-Type", "application/json")
+            match locate::apply_auth(ureq::post(&url).set("Content-Type", "application/json"), &cfg.auth_style, &cfg.api_key)
                 .timeout(std::time::Duration::from_secs(120))
                 .send_json(plan_body)
             {
