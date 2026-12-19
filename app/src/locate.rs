@@ -215,6 +215,7 @@ fn cells_prompt(target: &str, n: usize, cell_w: u32, cell_h: u32) -> String {
     )
 }
 
+
 /// Locate `target` in `img`. `progress` receives human-readable trace lines.
 pub fn locate(
     img: &RgbImage,

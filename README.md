@@ -167,6 +167,19 @@ not adopted — crop-based binary/2x2 decisions win because each round the
 target is *upscaled to visibility* before the model must judge it, whereas a
 context-preserved overlay asks the model to spot a 13px icon in a 1873px image.
 
+## ACE candidate-elimination experiment (2026-12-19, not shipped)
+
+One advisor query (kimi-k3.1-pro via opencode subagent) proposed ACE: hybrid
+coarse-locates, classical CV (median-background diff + connected components)
+enumerates whole sibling glyphs in an expanded window, VLM eliminates whole
+candidates (A-D options with row-context strips; stop at one candidate).
+Python prototype (`proto/ace.py`, tall full-column strips): detection exact
+(eye/camera columns), 3/5 strict hits with 0.0px error vs hybrid 1/5 — but
+the elimination picks are high-variance: Rust port scored 0/5 and even
+overrode a correct hybrid hit with a wrong candidate (31px move). Verdict:
+detection stage is valuable, VLM candidate elimination is not yet reliable
+enough to override hybrid; ACE hook removed from the shipped locator.
+
 ## Rust input backend fix
 
 `ydotool` mouse motion/click is not picked up by the X server here (typing works);
