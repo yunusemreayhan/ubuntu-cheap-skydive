@@ -238,7 +238,7 @@ impl Settings {
                             id,
                             tools: caps["tools"].as_bool().unwrap_or(false),
                             vision: caps["vision"].as_bool().unwrap_or(false) || mods.iter().any(|x| x == "image"),
-                            audio: mods.iter().any(|x| x == "audio"),
+                            audio: mods.iter().any(|x| x == "audio") && !tts,
                             tts,
                             thinking: caps["thinking"].as_bool().unwrap_or(false),
                         });
@@ -289,13 +289,15 @@ impl Settings {
         if !heur.is_empty() {
             return heur;
         }
-        if matches!(self.provider.as_str(), "ollama" | "lmstudio") {
-            return self.brain_models();
-        }
         flagged
     }
     fn asr_models(&self) -> Vec<String> {
-        self.models.iter().filter(|m| m.audio).map(|m| m.id.clone()).collect()
+        let flagged: Vec<String> = self.models.iter().filter(|m| m.audio).map(|m| m.id.clone()).collect();
+        if !flagged.is_empty() {
+            return flagged;
+        }
+        let pats = ["whisper", "transcribe", "asr"];
+        self.models.iter().filter(|m| pats.iter().any(|p| m.id.to_lowercase().contains(p))).map(|m| m.id.clone()).collect()
     }
 }
 
@@ -1611,9 +1613,13 @@ impl eframe::App for App {
                                     self.settings.brain_model = "kiro-agent".to_string();
                                 }
                                 self.settings.auth_style = auth.to_string();
+                                self.settings.models.clear();
+                                self.settings.models_error.clear();
                                 self.api_key = load_api_key_for(id);
-                                if *id != "kiro" && !self.api_key.is_empty() {
+                                if *id != "kiro" && (!self.api_key.is_empty() || matches!(*id, "ollama" | "lmstudio")) {
                                     self.settings.fetch_models(&self.api_key);
+                                } else if *id != "kiro" {
+                                    self.settings.models_error = format!("No API key configured for {label} — set its env var in ~/.config/evren/keys.env; model list will populate on Reload. (Showing no models instead of another provider's stale list.)");
                                 }
                                 self.settings.save();
                             }
@@ -1623,7 +1629,13 @@ impl eframe::App for App {
                 if self.settings.provider == "custom" || self.settings.provider == "azure" {
                     ui.horizontal(|ui| {
                         ui.label("Base URL:");
-                        ui.add(egui::TextEdit::singleline(&mut self.settings.base_url).desired_width(380.0));
+                        let resp = ui.add(egui::TextEdit::singleline(&mut self.settings.base_url).desired_width(380.0));
+                        if resp.lost_focus() {
+                            self.api_key = load_api_key_for(&self.settings.provider);
+                            self.settings.models.clear();
+                            self.settings.models_error.clear();
+                            self.settings.fetch_models(&self.api_key);
+                        }
                     });
                 }
                 if self.settings.provider == "custom" {
@@ -1633,6 +1645,8 @@ impl eframe::App for App {
                             for a in ["x-api-key", "bearer", "api-key", "anthropic"] {
                                 if ui.selectable_label(self.settings.auth_style == a, a).clicked() {
                                     self.settings.auth_style = a.to_string();
+                                    self.settings.models.clear();
+                                    self.settings.fetch_models(&self.api_key);
                                 }
                             }
                         });
