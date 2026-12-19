@@ -203,6 +203,12 @@ struct ModelInfo {
     audio: bool,
     tts: bool,
     thinking: bool,
+    /// Provider metadata (OpenCode Go): model trains on request data —
+    /// blocked unless workspace privacy allows training endpoints.
+    #[serde(default)]
+    training: bool,
+    #[serde(default)]
+    limited_regions: bool,
 }
 
 /// (id, label, base_url, auth_style, supports_tts)
@@ -358,6 +364,7 @@ fn fetch_models_blocking(base_url: &str, auth_style: &str, api_key: &str) -> Res
         } else {
             mods.iter().any(|x| x == "audio") && !tts
         };
+        let go = &m["go"];
         out.push(ModelInfo {
             id,
             tools: cap_flag("tools"),
@@ -365,6 +372,8 @@ fn fetch_models_blocking(base_url: &str, auth_style: &str, api_key: &str) -> Res
             audio,
             tts,
             thinking: cap_flag("thinking") || cap_flag("reasoning"),
+            training: go["training"].as_bool().unwrap_or(false),
+            limited_regions: go["limited_regions"].as_bool().unwrap_or(false),
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -414,7 +423,7 @@ impl Settings {
         self.models.clear();
         self.models_error.clear();
         if self.provider == "kiro" {
-            self.models = vec![ModelInfo { id: "kiro-agent".into(), tools: true, vision: false, audio: false, tts: false, thinking: true }];
+            self.models = vec![ModelInfo { id: "kiro-agent".into(), tools: true, vision: false, audio: false, tts: false, thinking: true, training: false, limited_regions: false }];
             self.revalidate_selections();
             return;
         }
@@ -581,6 +590,12 @@ impl Settings {
         }
         flagged
     }
+    fn model_training(&self, id: &str) -> bool {
+        self.models.iter().any(|m| m.id == id && m.training)
+    }
+    fn model_limited_regions(&self, id: &str) -> bool {
+        self.models.iter().any(|m| m.id == id && m.limited_regions)
+    }
     fn asr_models(&self) -> Vec<String> {
         let flagged: Vec<String> = self.models.iter().filter(|m| m.audio).map(|m| m.id.clone()).collect();
         if !flagged.is_empty() {
@@ -699,7 +714,8 @@ fn cli_models(args: &[String]) -> i32 {
         Ok(list) => {
             if json_out {
                 let arr: Vec<serde_json::Value> = list.iter().map(|m| serde_json::json!({
-                    "id": m.id, "tools": m.tools, "vision": m.vision, "audio": m.audio, "tts": m.tts, "thinking": m.thinking
+                    "id": m.id, "tools": m.tools, "vision": m.vision, "audio": m.audio, "tts": m.tts, "thinking": m.thinking,
+                    "training": m.training, "limited_regions": m.limited_regions
                 })).collect();
                 println!("{}", serde_json::to_string_pretty(&arr).unwrap_or_default());
             } else {
@@ -711,6 +727,8 @@ fn cli_models(args: &[String]) -> i32 {
                     if m.audio { flags.push("asr"); }
                     if m.tts { flags.push("tts"); }
                     if m.thinking { flags.push("thinking"); }
+                    if m.training { flags.push("trains-on-data!"); }
+                    if m.limited_regions { flags.push("limited-regions"); }
                     println!("{:<34} {}", m.id, flags.join(","));
                 }
             }
@@ -2183,6 +2201,21 @@ impl eframe::App for App {
                     if !self.settings.models.is_empty() && !self.settings.tts_model.is_empty() && !tts.contains(&self.settings.tts_model) { ui.colored_label(egui::Color32::from_rgb(230, 170, 60), format!("{} not in {} list — may not exist or lack this capability", self.settings.tts_model, self.settings.provider)); }
                     if tts.is_empty() {
                         ui.small("No TTS models listed for this provider — speaking falls back to EVREN voxcpm2 if an EVREN key is available.");
+                    }
+                }
+                {
+                    let selected = [
+                        ("brain", self.settings.brain_model.as_str()),
+                        ("vision", self.settings.eye_model.as_str()),
+                        ("dictation", self.settings.asr_model.as_str()),
+                        ("speaking", self.settings.tts_model.as_str()),
+                    ];
+                    for (role, m) in selected {
+                        if self.settings.model_training(m) {
+                            ui.colored_label(egui::Color32::from_rgb(230, 150, 60), format!(
+                                "⚠ {role} model '{m}' trains on request data — OpenCode Go blocks it until a workspace owner enables \"Allow paid endpoints that train on request data\" in Console → Settings → Privacy, or pick another model."
+                            ));
+                        }
                     }
                 }
                 ui.separator();
