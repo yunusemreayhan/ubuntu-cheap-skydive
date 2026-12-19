@@ -220,7 +220,7 @@ fn tool_schemas() -> Value {
         {"type": "function", "function": {"name": "click_text", "description": "Click a UI element by its accessibility name (e.g. 'Press Me Button', 'Visit Example Link'): finds it in the AT-SPI tree and clicks via its native accessibility action, or returns its centre coordinates for click(x,y).", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "Exact or partial element name"}}, "required": ["text"]}}},
         {"type": "function", "function": {"name": "speak", "description": "Speak a short message aloud to the user via text-to-speech (EVREN voxcpm2), with a desktop notification as fallback. Use when you need the user (e.g. to log in) and cannot proceed alone.", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "Short message to speak (<=400 chars)"}}, "required": ["text"]}}},
         {"type": "function", "function": {"name": "read_page", "description": "Read the loaded browser page's DOM text directly (CDP via remote-debugging port, AT-SPI document fallback) — no VLM needed. Optional url_contains filter, direction: 'down' (default, feeds/pagination downwards) or 'up' (load older chat messages, e.g. Teams), scrolls: how many scroll-and-collect rounds (default 8). Returns NO_PAGE_CONTENT when the window was launched without accessibility/remote-debugging flags — then fall back to see().", "parameters": {"type": "object", "properties": {"url_contains": {"type": "string"}, "direction": {"type": "string", "description": "'down' or 'up'"}, "scrolls": {"type": "integer"}}, "required": []}}},
-        {"type": "function", "function": {"name": "run_python", "description": "Run a short Python snippet with subprocess (python3 -c, 60s timeout, DISPLAY=:0 and YDOTOOL_SOCKET=/tmp/.ydotool_socket set) and return its stdout+stderr. Fallback/workaround tool: e.g. use xdotool/wmctrl/ydotool via python, or compute something. Used when a built-in action does not work as intended.", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "Python source to execute"}}, "required": ["code"]}}},
+        {"type": "function", "function": {"name": "run_python", "description": "Run a short Python snippet with subprocess (python3 -c, 60s timeout, DISPLAY=:0 and YDOTOOL_SOCKET=/tmp/.ydotool_socket set) and return its stdout+stderr. LAST-RESORT fallback only (max 3 calls per task, framework-enforced): e.g. a Wayland-capable input workaround when xdotool cannot reach a window. Never use it to probe windows/processes (use windows()/ui_state()) or for repeated web scraping (use read_page/see()+scroll; at most one comprehensive fetch).", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "Python source to execute"}}, "required": ["code"]}}},
         {"type": "function", "function": {"name": "done", "description": "Finish the task successfully and give the final answer to the user (what was done / the requested information). Call ONLY after you verified the result.", "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}}},
         {"type": "function", "function": {"name": "blocked", "description": "Stop and report that the task could not be completed. Use after ~2-3 failed attempts: say which tool/action did not work as intended, what you tried, any workaround you ran (e.g. a python script), and a note for debugging. Shown to the user as a failure report.", "parameters": {"type": "object", "properties": {"summary": {"type": "string", "description": "What failed, what was tried, workaround/next steps"}}, "required": ["summary"]}}}
     ])
@@ -245,7 +245,7 @@ Rules:\n\
 - In Teams if the To: field warns the contact info does not look right: click it, press ctrl+a, press BackSpace, type the name again, wait 2 s, then click the first suggestion.\n\
 - For web: open(url), wait 4-5 s, see/read, scroll + see for more. Use see(what='...') when you need actual page text to summarize.\n\
 - VERIFICATION IS MANDATORY: after every action verify via ui_state()/read_page()/windows()/see() and confirm it actually happened (e.g. message appears in the chat, URL loaded, file/print visible). Never call done() without confirming the result in structured state or a screenshot.\n\
-- If an action does not work (nothing changed / same error), do NOT loop forever: try at most 2-3 different approaches (rephrase target, focus window first, different tool). If a built-in tool is not working as intended (e.g. xdotool cannot type into a Wayland window), you may use run_python(code) to run a fallback script (e.g. wmctrl/xdotool/ydotool, or launch an X11 app) and say so.\n\
+- If an action does not work (nothing changed / same error), do NOT loop forever: try at most 2-3 different approaches (rephrase target, focus window first, different tool). If a built-in tool is not working as intended (e.g. xdotool cannot type into a Wayland window), you may use run_python(code) as a LAST RESORT (max 3 calls per task, framework-enforced) and say so. Never use run_python to probe windows/processes (use windows()/ui_state()) or for repeated web scraping: if browser tools cannot read a page after 2 attempts, make ONE comprehensive urllib fetch+extraction; otherwise prefer read_page/see() with scroll for browser content.\n\
 - If you still cannot do it: call blocked(summary=...) with a clear report: which tool did not work as intended, what you tried (~attempts count), what workaround you ran (e.g. python script), and a hint for later debugging (e.g. 'needs a Wayland-capable input tool'). Do not call done for failure — use blocked.\n\
 - A planning controller gave you a suggested plan at the start; follow it, adapt if reality differs. Be concise in your reasoning.\n\
 - Finish with done(summary=...) containing the final answer for the user, or blocked(summary=...) if you failed.\n\
@@ -1145,6 +1145,7 @@ pub fn spawn_agent(
             json!({"role": "user", "content": format!("Goal: {goal}{prev_ctx}\n\nAUTOMATIC INITIAL OBSERVATION taken just now before your first step:\n{init_obs}\n\nController plan (you may adapt it if the screen shows something else):\n{}", plan)}),
         ];
 
+        let mut run_python_calls: u32 = 0;
         for step_n in 0..cfg.max_steps {
             if state.lock().unwrap().stop {
                 break;
@@ -1231,11 +1232,19 @@ pub fn spawn_agent(
                 repaint();
                 let t_call = std::time::Instant::now();
                 let eyes_before = locate::eyes_totals();
-                let (result_text, is_done) = match exec_tool(name, &args, &cfg, &state, &repaint, step_n + 1) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        log(&state, &repaint, LineKind::Error, format!("   tool error: {e}"));
-                        (format!("ERROR: {e}"), false)
+                let (result_text, is_done) = if name == "run_python" && run_python_calls >= 3 {
+                    log(&state, &repaint, LineKind::Error, "   run_python budget exhausted (max 3 per task)");
+                    ("ERROR: run_python budget exhausted for this task (max 3). Use built-in tools (ui_state/read_page/see/windows) or finish with done/blocked.".to_string(), false)
+                } else {
+                    if name == "run_python" {
+                        run_python_calls += 1;
+                    }
+                    match exec_tool(name, &args, &cfg, &state, &repaint, step_n + 1) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            log(&state, &repaint, LineKind::Error, format!("   tool error: {e}"));
+                            (format!("ERROR: {e}"), false)
+                        }
                     }
                 };
                 let dur = t_call.elapsed().as_secs_f64();
