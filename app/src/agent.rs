@@ -4,14 +4,36 @@
 //! This module is the Rust port of the kiro/skydive-freeform experiment.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::input;
 use crate::locate::{self, LocateConfig};
+
+// Sub-agent (research worker) usage counters; folded into the parent tool's
+// token/credit totals by the main loop (its HTTP time counts inside the tool duration).
+static RESEARCH_TOK_IN: AtomicU64 = AtomicU64::new(0);
+static RESEARCH_TOK_OUT: AtomicU64 = AtomicU64::new(0);
+static RESEARCH_CREDITS_MICRO: AtomicU64 = AtomicU64::new(0);
+
+fn research_count_usage(u: &Value) {
+    RESEARCH_TOK_IN.fetch_add(u["prompt_tokens"].as_u64().unwrap_or(0), Ordering::Relaxed);
+    RESEARCH_TOK_OUT.fetch_add(u["completion_tokens"].as_u64().unwrap_or(0), Ordering::Relaxed);
+    let cr = usage_credits(u);
+    RESEARCH_CREDITS_MICRO.fetch_add((cr * 1e6).round() as u64, Ordering::Relaxed);
+}
+
+fn research_totals() -> (u64, u64, f64) {
+    (
+        RESEARCH_TOK_IN.load(Ordering::Relaxed),
+        RESEARCH_TOK_OUT.load(Ordering::Relaxed),
+        RESEARCH_CREDITS_MICRO.load(Ordering::Relaxed) as f64 / 1e6,
+    )
+}
 use crate::paths;
 use crate::shot;
 
@@ -420,6 +442,350 @@ fn fetch_url_text(url: &str, query: &str) -> String {
     let joined = parts.join("\n---\n");
     let capped: String = joined.chars().take(9000).collect();
     format!("URL: {url}\n(query {:?} terms {:?}, {} passage(s))\n{capped}", query, terms, chosen.len())
+}
+
+
+fn trunc_chars(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect() }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        } else if b[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn extract_attr(tag: &str, name: &str) -> Option<String> {
+    let low = tag.to_ascii_lowercase();
+    let pos = low.find(name)?;
+    let after = &tag[pos + name.len()..];
+    let q = after.chars().next()?;
+    if q != '"' && q != '\'' { return None; }
+    let rest = &after[1..];
+    let end = rest.find(q)?;
+    Some(rest[..end].to_string())
+}
+
+/// Keyless web search (DuckDuckGo Lite HTML): returns top ~6 title/URL/snippet rows.
+fn search_web_text(query: &str) -> String {
+    let url = format!("https://lite.duckduckgo.com/lite/?q={}", urlencode(query));
+    let html = match ureq::get(&url)
+        .set("User-Agent", "Mozilla/5.0 (X11; Ubuntu; Linux x86_64) CheapSkydive/0.2")
+        .timeout(std::time::Duration::from_secs(20))
+        .call()
+    {
+        Ok(r) => r.into_string().unwrap_or_default(),
+        Err(e) => return format!("ERROR: search_web {query:?} failed: {e}"),
+    };
+    let low = html.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut idx = 0usize;
+    let mut n = 0usize;
+    while n < 6 && idx < low.len() {
+        let rel = match low[idx..].find("class='result-link'").map(|x| (x, 20usize)).or_else(|| low[idx..].find("class=\"result-link\"").map(|x| (x, 20usize))) {
+            Some(v) => v,
+            None => break,
+        };
+        let cls_pos = idx + rel.0;
+        let Some(a_start) = low[..cls_pos].rfind("<a ") else { idx = cls_pos + 10; continue };
+        let Some(gt_rel) = low[cls_pos..].find('>') else { break };
+        let tag_end = cls_pos + gt_rel;
+        let tag = &html[a_start..=tag_end];
+        let Some(close_rel) = low[tag_end..].find("</a>") else { break };
+        let close = tag_end + close_rel;
+        let title = html_to_text(&html[tag_end + 1..close]);
+        let href = extract_attr(tag, "href").unwrap_or_default();
+        let u = if let Some(p) = href.find("uddg=") {
+            let rest = &href[p + 5..];
+            let end = rest.find('&').unwrap_or(rest.len());
+            percent_decode(&rest[..end])
+        } else if href.starts_with("//") {
+            format!("https:{href}")
+        } else {
+            href.clone()
+        };
+        let mut snippet = String::new();
+        if let Some(sr) = low[close..].find("result-snippet") {
+            let sp = close + sr;
+            if let Some(gt) = low[sp..].find('>') {
+                let s_start = sp + gt + 1;
+                if let Some(end) = low[s_start..].find("</td>") {
+                    snippet = html_to_text(&html[s_start..s_start + end]);
+                }
+            }
+        }
+        if !u.trim().is_empty() && !title.trim().is_empty() {
+            n += 1;
+            out.push_str(&format!("{}. {}\n   URL: {}\n   {}\n", n, trunc_chars(title.trim(), 140), u.trim(), trunc_chars(snippet.trim(), 220)));
+        }
+        idx = close + 4;
+    }
+    if out.is_empty() {
+        return format!("ERROR: search_web: no results parsed for {query:?} (endpoint blocked or changed)");
+    }
+    format!("SEARCH RESULTS for {query:?}:\n{out}")
+}
+
+struct ResearchBudget {
+    max_depth: u32,
+    max_agents: u32,
+    agents_used: u32,
+    max_net_calls: u32,
+    net_calls: u32,
+    deadline: Instant,
+    sources: Vec<String>,
+}
+
+fn research_tools_schema() -> Value {
+    json!([
+        {"type": "function", "function": {"name": "search_web", "description": "Web search (DuckDuckGo): returns top results with title, URL and snippet. Use it to discover authoritative URLs, then fetch_url them.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "Search query"}}, "required": ["query"]}}},
+        {"type": "function", "function": {"name": "fetch_url", "description": "Fetch a public web page directly and return readable text. Pass 'query' (1-3 keywords, token-matched) to return only relevant passages; without query returns the first ~10000 chars.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "query": {"type": "string"}}, "required": ["url"]}}},
+        {"type": "function", "function": {"name": "branch", "description": "Spawn a fresh recursive research sub-agent in its own context window for an independent sub-question. Returns its concise answer. Use for parallel/branching investigation when a question splits into separate topics.", "parameters": {"type": "object", "properties": {"question": {"type": "string", "description": "Self-contained sub-question"}}, "required": ["question"]}}},
+        {"type": "function", "function": {"name": "finish", "description": "Finish this research branch and return a concise, evidence-backed answer (<=1400 chars) with key facts and source URLs.", "parameters": {"type": "object", "properties": {"answer": {"type": "string", "description": "Final concise answer for the parent/caller"}}, "required": ["answer"]}}}
+    ])
+}
+
+fn research_event_start(state: &Arc<Mutex<AgentState>>, step_n: u32, depth: u32, name: &str, args: &str, brain_model: &str) -> u32 {
+    let mut s = state.lock().unwrap();
+    let id = s.tools.len() as u32 + 1;
+    let cur_turn = s.turn;
+    s.status = format!("research(depth {depth}): {name}");
+    s.tools.push(ToolEvent {
+        id,
+        step: step_n,
+        turn: cur_turn,
+        name: format!("research.{name}"),
+        args: args.to_string(),
+        agent: format!("research(depth {depth}) → brain({brain_model})"),
+        in_progress: true,
+        ..Default::default()
+    });
+    id
+}
+
+fn research_event_finish(state: &Arc<Mutex<AgentState>>, id: u32, result: &str, duration: f64, ok: bool) {
+    let mut s = state.lock().unwrap();
+    if let Some(t) = s.tools.iter_mut().find(|t| t.id == id) {
+        t.result = trunc_chars(result, 4000);
+        t.duration = duration;
+        t.ok = ok;
+        t.in_progress = false;
+        t.done = true;
+    }
+}
+
+/// Recursive autonomous research worker: isolated context per agent; branches
+/// spawn child workers with fresh context. Returns only a concise final answer.
+fn run_research_agent(
+    question: &str,
+    depth: u32,
+    budget: &mut ResearchBudget,
+    cfg: &AgentConfig,
+    state: &Arc<Mutex<AgentState>>,
+    repaint: &Arc<dyn Fn() + Send + Sync>,
+    step_n: u32,
+) -> String {
+    if depth > budget.max_depth {
+        return format!("ERROR: branch depth limit reached (max {}); do not branch further — investigate directly or finish.", budget.max_depth);
+    }
+    let max_steps = if depth == 0 { 8 } else { 6 };
+    let system = format!(
+        "You are an autonomous recursive research sub-agent working on the public web for a desktop assistant. Your context window is isolated; only your final answer is returned to the caller.\n\
+Tools: search_web(query), fetch_url(url, query?), branch(question), finish(answer).\n\
+Method:\n\
+- Broad or ambiguous questions: decompose them. Use branch(question) to hand an independent sub-question to a fresh sub-agent with its own context when that genuinely helps (current depth {}/{}, agents used {}/{}).\n\
+- Use search_web to discover authoritative sources, then fetch_url with 1-3 targeted keywords (token matching, not exact phrase). Fetch different sections of a long page with different queries when needed. Avoid fetching the same URL redundantly.\n\
+- Keep track of findings, contradictions and gaps; never fabricate. Prefer primary/authoritative pages.\n\
+- Be efficient: at most ~6 tool calls per agent. When you have enough evidence, call finish(answer=...) with a concise answer (<=1400 chars) covering ALL parts of the question, including notable items that might be easy to miss, plus source URLs.\n\
+- Never reply with text only: always emit a tool call (search_web, fetch_url, branch or finish).",
+        depth, budget.max_depth, budget.agents_used, budget.max_agents
+    );
+    let tools = research_tools_schema();
+    let mut messages: Vec<Value> = vec![
+        json!({"role": "system", "content": system}),
+        json!({"role": "user", "content": format!("Research question: {question}\nInvestigate autonomously and finish with finish(answer=...).")}),
+    ];
+    let mut final_answer: Option<String> = None;
+    let mut no_tool = 0u32;
+    let mut last_content = String::new();
+    for _ in 0..max_steps {
+        if state.lock().unwrap().stop {
+            return "Research stopped by user before finishing.".into();
+        }
+        if Instant::now() > budget.deadline {
+            return "Research timed out before finishing (time budget exhausted).".into();
+        }
+        let (resp, _dt) = match chat(cfg, &mut messages, &tools, "auto") {
+            Ok(r) => r,
+            Err(e) => return format!("ERROR: research sub-agent LLM call failed: {e}"),
+        };
+        if let Some(u) = resp.get("usage") {
+            research_count_usage(u);
+        }
+        let msg = &resp["choices"][0]["message"];
+        let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if !content.is_empty() {
+            last_content = content.clone();
+        }
+        let calls = msg.get("tool_calls").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if calls.is_empty() {
+            no_tool += 1;
+            if no_tool >= 3 { break; }
+            messages.push(json!({"role": "assistant", "content": content}));
+            messages.push(json!({"role": "user", "content": "Call a tool now: search_web, fetch_url, branch or finish(answer=...). Do not reply with text only."}));
+            continue;
+        }
+        no_tool = 0;
+        messages.push(json!({
+            "role": "assistant",
+            "content": if content.is_empty() { Value::Null } else { json!(content) },
+            "tool_calls": calls
+        }));
+        for tc in calls.iter() {
+            if state.lock().unwrap().stop {
+                return "Research stopped by user before finishing.".into();
+            }
+            let call_id = tc["id"].as_str().unwrap_or("").to_string();
+            let tname = tc["function"]["name"].as_str().unwrap_or("");
+            let targs_s = tc["function"]["arguments"].as_str().unwrap_or("{}");
+            let targs: Value = serde_json::from_str(targs_s).unwrap_or_else(|_| json!({}));
+            let ev_t0 = Instant::now();
+            let ev_id = research_event_start(state, step_n, depth, tname, targs_s, &cfg.brain_model);
+            repaint();
+            let result_text: String = match tname {
+                "finish" => {
+                    let mut ans = targs["answer"].as_str().unwrap_or("").trim().to_string();
+                    if ans.is_empty() { ans = last_content.clone(); }
+                    if !ans.is_empty() { final_answer = Some(ans.clone()); }
+                    format!("finished: {}", trunc_chars(&ans, 300))
+                }
+                "search_web" => {
+                    let q = targs["query"].as_str().unwrap_or("").trim().to_string();
+                    if q.is_empty() {
+                        "ERROR: search_web: missing query".into()
+                    } else if budget.net_calls >= budget.max_net_calls {
+                        "ERROR: research web-call budget exhausted — finish with what you have.".into()
+                    } else if Instant::now() > budget.deadline {
+                        "ERROR: research time budget exhausted — finish now.".into()
+                    } else {
+                        budget.net_calls += 1;
+                        trunc_chars(&search_web_text(&q), 4500)
+                    }
+                }
+                "fetch_url" => {
+                    let u = targs["url"].as_str().unwrap_or("").trim().to_string();
+                    let q = targs["query"].as_str().unwrap_or("");
+                    if u.is_empty() {
+                        "ERROR: fetch_url: missing url".into()
+                    } else if budget.net_calls >= budget.max_net_calls {
+                        "ERROR: research web-call budget exhausted — finish with what you have.".into()
+                    } else if Instant::now() > budget.deadline {
+                        "ERROR: research time budget exhausted — finish now.".into()
+                    } else {
+                        budget.net_calls += 1;
+                        let r = fetch_url_text(&u, q);
+                        if !r.starts_with("ERROR") && !budget.sources.iter().any(|s| s == &u) {
+                            budget.sources.push(u.clone());
+                        }
+                        trunc_chars(&r, 6000)
+                    }
+                }
+                "branch" => {
+                    let q = targs["question"].as_str().unwrap_or("").trim().to_string();
+                    if q.is_empty() {
+                        "ERROR: branch: missing question".into()
+                    } else if depth >= budget.max_depth {
+                        "ERROR: branch depth limit reached — investigate this sub-question yourself or finish.".into()
+                    } else if budget.agents_used >= budget.max_agents {
+                        "ERROR: research branch budget exhausted — do not spawn more sub-agents; finish or investigate directly.".into()
+                    } else if Instant::now() > budget.deadline {
+                        "ERROR: research time budget exhausted — finish now.".into()
+                    } else {
+                        budget.agents_used += 1;
+                        let child = run_research_agent(&q, depth + 1, budget, cfg, state, repaint, step_n);
+                        trunc_chars(&format!("Sub-agent (depth {}) investigated {q:?} and answered:\n{child}", depth + 1), 4500)
+                    }
+                }
+                other => format!("ERROR: unknown research tool {other}; available: search_web, fetch_url, branch, finish"),
+            };
+            let dur = ev_t0.elapsed().as_secs_f64();
+            let ok = !result_text.starts_with("ERROR");
+            research_event_finish(state, ev_id, &result_text, dur, ok);
+            messages.push(json!({"role": "tool", "tool_call_id": call_id, "content": cap_for_brain(&result_text)}));
+            if tname == "finish" { break; }
+        }
+        if final_answer.is_some() { break; }
+    }
+    match final_answer {
+        Some(a) => a,
+        None => {
+            let fallback = if last_content.trim().is_empty() { "(no answer produced)" } else { last_content.trim() };
+            format!("Research did not call finish; partial result: {}", trunc_chars(fallback, 1500))
+        }
+    }
+}
+
+fn research_run(
+    question: &str,
+    depth_limit: u32,
+    cfg: &AgentConfig,
+    state: &Arc<Mutex<AgentState>>,
+    repaint: &Arc<dyn Fn() + Send + Sync>,
+    step_n: u32,
+) -> String {
+    let mut budget = ResearchBudget {
+        max_depth: depth_limit.clamp(1, 3),
+        max_agents: 5,
+        agents_used: 1,
+        max_net_calls: 14,
+        net_calls: 0,
+        deadline: Instant::now() + Duration::from_secs(110),
+        sources: Vec::new(),
+    };
+    let answer = run_research_agent(question, 0, &mut budget, cfg, state, repaint, step_n);
+    let mut out = format!(
+        "RESEARCH REPORT ({} agent(s), {} web call(s), {} source(s)):\n{}\n",
+        budget.agents_used, budget.net_calls, budget.sources.len(), answer
+    );
+    if !budget.sources.is_empty() {
+        out.push_str("\nSources consulted:\n");
+        for u in budget.sources.iter().take(10) {
+            out.push_str(&format!("- {u}\n"));
+        }
+    }
+    trunc_chars(&out, 6000)
 }
 
 fn cap_for_brain(text: &str) -> String {
