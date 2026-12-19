@@ -565,6 +565,25 @@ impl App {
             overlap: self.settings.overlap,
             upscale: self.settings.upscale,
             source: "gui".into(),
+            minimize_on_start: {
+                let ctx = ctx.clone();
+                Some(Arc::new(move || {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }))
+            },
+            focus_on_done: {
+                let ctx = ctx.clone();
+                Some(Arc::new(move || {
+                    // Un-minimize (works on Wayland), then focus/raise; also
+                    // flash the dock icon in case Wayland focus-stealing
+                    // prevention refuses the focus itself.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Informational,
+                    ));
+                }))
+            },
             ..Default::default()
         };
         let repaint: Arc<dyn Fn() + Send + Sync> = {
@@ -1523,10 +1542,11 @@ impl eframe::App for App {
                         }
                         ui.add_space(2.0);
                         for t in snapshot.tools.iter() {
-                            let status = if t.in_progress { "⏳" } else if t.ok { "✓" } else { "✗" };
+                            // ASCII status tags: the default egui font lacks ⏳/✓/✗ glyphs.
+                            let status = if t.in_progress { "running" } else if t.ok { "ok" } else { "failed" };
                             let short_args: String = if t.args.chars().count() > 70 { format!("{}…", t.args.chars().take(70).collect::<String>()) } else { t.args.clone() };
                             let hdr = format!(
-                                "#{} {} {}({}) · {} · {:.1}s{}",
+                                "#{} [{}] {}({}) · {} · {:.1}s{}",
                                 t.id, status, t.name, short_args, t.agent, t.duration,
                                 if t.eyes.is_empty() { String::new() } else { format!(" · {} eyes steps", t.eyes.len()) }
                             );

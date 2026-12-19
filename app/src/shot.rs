@@ -34,16 +34,29 @@ fn grab(helper: &Path, out: &Path) -> Result<RgbImage, String> {
 }
 
 pub fn screenshot(helper: &Path, out: &Path) -> Result<RgbImage, String> {
-    let img = grab(helper, out)?;
-    // Detect a fully black frame (screen asleep/locked) and retry after waking.
-    let dark = image::imageops::resize(&img, 32, 18, image::imageops::FilterType::Nearest)
-        .pixels()
-        .all(|p| p[0] < 8 && p[1] < 8 && p[2] < 8);
-    if dark {
-        wake_screen();
-        return grab(helper, out);
+    // Retry up to 3 times: the portal can fail instantly (error code 2, e.g.
+    // transient/busy/locked screen) and a fully black frame means the
+    // screen is asleep — wake and try again in both cases.
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match grab(helper, out) {
+            Ok(img) => {
+                let dark = image::imageops::resize(&img, 32, 18, image::imageops::FilterType::Nearest)
+                    .pixels()
+                    .all(|p| p[0] < 8 && p[1] < 8 && p[2] < 8);
+                if !dark || attempt == 2 {
+                    return Ok(img);
+                }
+                wake_screen();
+            }
+            Err(e) => {
+                last_err = e;
+                wake_screen();
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(700));
     }
-    Ok(img)
+    Err(last_err)
 }
 
 /// Resolve the shot.py helper: the copy embedded in the binary (materialised

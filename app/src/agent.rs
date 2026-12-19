@@ -29,6 +29,13 @@ pub struct AgentConfig {
     pub max_steps: u32,
     /// "gui" or "cli" — recorded in the session so history can badge CLI runs.
     pub source: String,
+    /// GUI mode: minimize our own window while the agent runs (keeps it out
+    /// of screenshots) — egui ViewportCommand, works on Wayland where
+    /// xdotool cannot see our native window.
+    pub minimize_on_start: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// GUI mode: called when the run finishes — un-minimize + focus our
+    /// window so the user sees the result immediately.
+    pub focus_on_done: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for AgentConfig {
@@ -45,6 +52,8 @@ impl Default for AgentConfig {
             shots_dir: paths::shots_dir(),
             max_steps: 50,
             source: "gui".into(),
+            minimize_on_start: None,
+            focus_on_done: None,
         }
     }
 }
@@ -592,6 +601,9 @@ pub fn spawn_agent(
         }
         // Keep our own window out of screenshots while the agent runs.
         let _ = input::minimize_app();
+        if let Some(f) = &cfg.minimize_on_start {
+            f();
+        }
         std::thread::sleep(Duration::from_millis(400));
 
         // Automatic initial observation: screenshot + OS window report BEFORE the brain asks anything.
@@ -820,6 +832,10 @@ pub fn spawn_agent(
             }
         }
         let _ = input::restore_app();
+        if let Some(f) = &cfg.focus_on_done {
+            f();
+            repaint();
+        }
         {
             let mut s = state.lock().unwrap();
             s.running = false;

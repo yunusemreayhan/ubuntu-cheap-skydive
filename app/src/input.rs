@@ -68,14 +68,30 @@ pub fn scroll(ticks: i32) -> Result<(), String> {
 }
 
 fn app_windows() -> Vec<String> {
-    let out = Command::new("xdotool")
-        .args(["search", "--onlyvisible", "--name", "^Cheap Skydive$"])
-        .env("DISPLAY", display())
-        .output();
-    match out {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
-        Err(_) => vec![],
+    // NOTE: include minimized windows — searching only visible ones can never
+    // find our own window again after we minimized it. (On native Wayland
+    // neither wmctrl nor xdotool can see our window at all; the GUI uses
+    // egui ViewportCommand::Minimized/Focus for that case, this is the
+    // X11/XWayland fallback.)
+    let mut ids: Vec<String> = list_windows()
+        .into_iter()
+        .filter(|w| {
+            w.title.trim() == "Cheap Skydive"
+                || w.class.eq_ignore_ascii_case("cheap-skydive.cheap-skydive")
+                || w.class.eq_ignore_ascii_case("cheap-skydive")
+        })
+        .map(|w| w.id)
+        .collect();
+    if ids.is_empty() {
+        let out = Command::new("xdotool")
+            .args(["search", "--name", "^Cheap Skydive$"])
+            .env("DISPLAY", display())
+            .output();
+        if let Ok(o) = out {
+            ids = String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        }
     }
+    ids
 }
 
 pub fn minimize_app() -> Result<(), String> {
@@ -88,6 +104,7 @@ pub fn minimize_app() -> Result<(), String> {
 pub fn restore_app() -> Result<(), String> {
     for w in app_windows() {
         let _ = Command::new("xdotool").args(["windowactivate", "--sync", &w]).env("DISPLAY", display()).status();
+        let _ = Command::new("xdotool").args(["windowraise", &w]).env("DISPLAY", display()).status();
     }
     Ok(())
 }
