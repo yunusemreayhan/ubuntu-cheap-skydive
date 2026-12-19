@@ -29,6 +29,21 @@ pub fn eyes_totals() -> (u64, u64, f64) {
     )
 }
 
+pub fn auth_header_name(style: &str) -> &'static str {
+    match style {
+        "bearer" => "Authorization",
+        "api-key" => "api-key",
+        _ => "X-API-Key",
+    }
+}
+
+pub fn auth_header_value(style: &str, key: &str) -> String {
+    match style {
+        "bearer" => format!("Bearer {}", if key.is_empty() { "ollama" } else { key }),
+        _ => key.to_string(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TraceEntry {
     pub phase: String,
@@ -49,6 +64,9 @@ pub struct LocateResult {
 pub struct LocateConfig {
     pub api_key: String,
     pub base_url: String,
+    /// "x-api-key" (EVREN) | "bearer" (OpenAI/OpenRouter/Gemini/local) |
+    /// "api-key" (Azure) | "anthropic" | "kiro" (no HTTP auth)
+    pub auth_style: String,
     pub model: String,
     pub upscale: u32,
     pub switch_side: u32,
@@ -62,6 +80,7 @@ impl Default for LocateConfig {
         Self {
             api_key: String::new(),
             base_url: "https://evren-llmapi.ssyz.org.tr/v1".into(),
+            auth_style: "x-api-key".into(),
             model: "qwen3-vl-30b".into(),
             upscale: 1024,
             switch_side: 250,
@@ -131,7 +150,7 @@ pub fn ask(cfg: &LocateConfig, prompt: &str, images: &[RgbImage]) -> Result<(Str
     let url = format!("{}/chat/completions", cfg.base_url);
     let t0 = std::time::Instant::now();
     let resp = ureq::post(&url)
-        .set("X-API-Key", &cfg.api_key)
+        .set(auth_header_name(&cfg.auth_style), &auth_header_value(&cfg.auth_style, &cfg.api_key))
         .set("Content-Type", "application/json")
         .timeout(std::time::Duration::from_secs(120))
         .send_json(body)
@@ -319,7 +338,7 @@ pub fn describe(cfg: &LocateConfig, prompt: &str, im: &RgbImage, max_tokens: u32
     let url = format!("{}/chat/completions", cfg.base_url);
     let t0 = std::time::Instant::now();
     let resp = ureq::post(&url)
-        .set("X-API-Key", &cfg.api_key)
+        .set(auth_header_name(&cfg.auth_style), &auth_header_value(&cfg.auth_style, &cfg.api_key))
         .set("Content-Type", "application/json")
         .timeout(std::time::Duration::from_secs(120))
         .send_json(body)

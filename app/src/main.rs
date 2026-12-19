@@ -31,6 +31,64 @@ fn load_api_key() -> String {
     String::new()
 }
 
+fn load_api_key_for(provider: &str) -> String {
+    let names: &[&str] = match provider {
+        "openai" => &["OPENAI_API_KEY"],
+        "anthropic" => &["ANTHROPIC_API_KEY"],
+        "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        "azure" => &["AZURE_OPENAI_API_KEY"],
+        "ollama" | "lmstudio" => &[],
+        _ => &["EVREN_LLM_API_KEY"],
+    };
+    for n in names {
+        if let Ok(v) = std::env::var(n) {
+            let v = v.trim();
+            if !v.is_empty() {
+                return v.to_string();
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if let Ok(content) = std::fs::read_to_string(Path::new(&home).join(".config/evren/keys.env")) {
+            let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            for line in content.lines() {
+                let line = line.trim();
+                if let Some((k, v)) = line.split_once('=') {
+                    map.insert(k.trim().to_string(), v.trim().trim_matches('"').trim_matches('\'').to_string());
+                }
+            }
+            for n in names {
+                if let Some(v) = map.get(*n) {
+                    if !v.is_empty() {
+                        return v.clone();
+                    }
+                }
+            }
+        }
+    }
+    if matches!(provider, "evren" | "kiro" | "custom" | "") {
+        return load_api_key();
+    }
+    String::new()
+}
+
+/// (base_url, auth_style, api_key, tts_base_url, tts_api_key, tts_auth_style, kiro_brain)
+fn resolve_endpoints(settings: &Settings, api_key: &str) -> (String, String, String, String, String, String, bool) {
+    const EVREN_BASE: &str = "https://evren-llmapi.ssyz.org.tr/v1";
+    if settings.provider == "kiro" {
+        let ek = load_api_key_for("evren");
+        return (EVREN_BASE.into(), "x-api-key".into(), ek.clone(), EVREN_BASE.into(), ek, "x-api-key".into(), true);
+    }
+    let auth = settings.effective_auth();
+    let (tts_base, tts_key, tts_auth) = if settings.preset_supports_tts() {
+        (settings.base_url.clone(), api_key.to_string(), auth.clone())
+    } else {
+        (EVREN_BASE.into(), load_api_key_for("evren"), "x-api-key".into())
+    };
+    (settings.base_url.clone(), auth, api_key.to_string(), tts_base, tts_key, tts_auth, false)
+}
+
 // ---------------------------------------------------------------- settings
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -39,8 +97,23 @@ struct ModelInfo {
     tools: bool,
     vision: bool,
     audio: bool,
+    tts: bool,
     thinking: bool,
 }
+
+/// (id, label, base_url, auth_style, supports_tts)
+const PROVIDER_PRESETS: &[(&str, &str, &str, &str, bool)] = &[
+    ("evren", "EVREN", "https://evren-llmapi.ssyz.org.tr/v1", "x-api-key", true),
+    ("openai", "OpenAI", "https://api.openai.com/v1", "bearer", true),
+    ("anthropic", "Anthropic", "https://api.anthropic.com/v1", "anthropic", false),
+    ("gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "bearer", false),
+    ("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "bearer", false),
+    ("ollama", "Ollama (local)", "http://localhost:11434/v1", "bearer", false),
+    ("lmstudio", "LM Studio (local)", "http://localhost:1234/v1", "bearer", false),
+    ("azure", "Azure OpenAI", "https://YOUR-RESOURCE.openai.azure.com/openai/v1", "api-key", true),
+    ("kiro", "Kiro CLI (local, brain only)", "", "kiro", false),
+    ("custom", "Custom URL", "", "x-api-key", true),
+];
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Settings {
@@ -48,6 +121,12 @@ struct Settings {
     brain_model: String,
     eye_model: String,
     asr_model: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    auth_style: String,
+    #[serde(default = "default_tts_model")]
+    tts_model: String,
     switch_side: u32,
     max_side: u32,
     overlap: f32,
@@ -66,6 +145,10 @@ struct Settings {
     models_error: String,
 }
 
+fn default_tts_model() -> String {
+    "voxcpm2".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -77,6 +160,9 @@ impl Default for Settings {
             brain_model: "qwen3.8-flash-next".into(),
             eye_model: "qwen3-vl-30b".into(),
             asr_model: "qwen3-asr-1.7b".into(),
+            provider: "evren".into(),
+            auth_style: "x-api-key".into(),
+            tts_model: "voxcpm2".into(),
             switch_side: 250,
             max_side: 100,
             overlap: 0.25,
@@ -105,6 +191,12 @@ impl Settings {
             }
         }
         let mut s: Settings = found.unwrap_or_default();
+        if s.provider.is_empty() {
+            s.provider = if s.base_url.contains("evren-llmapi") { "evren".into() } else { "custom".into() };
+        }
+        if s.tts_model.is_empty() {
+            s.tts_model = "voxcpm2".into();
+        }
         if !api_key.is_empty() {
             s.fetch_models(api_key);
         }
@@ -120,8 +212,9 @@ impl Settings {
     fn fetch_models(&mut self, api_key: &str) {
         self.models_error.clear();
         let url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        let auth = self.effective_auth();
         let resp = ureq::get(&url)
-            .set("X-API-Key", api_key)
+            .set(locate::auth_header_name(&auth), &locate::auth_header_value(&auth, api_key))
             .timeout(std::time::Duration::from_secs(20))
             .call();
         match resp {
@@ -138,11 +231,15 @@ impl Settings {
                             .as_array()
                             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
                             .unwrap_or_default();
+                        let id_lower = id.to_lowercase();
+                        let tts = id_lower.contains("tts") || id_lower.contains("vox") || id_lower.contains("speech")
+                            || (mods.iter().any(|x| x == "audio") && !id_lower.contains("asr") && !id_lower.contains("whisper") && !id_lower.contains("transcribe"));
                         out.push(ModelInfo {
                             id,
                             tools: caps["tools"].as_bool().unwrap_or(false),
                             vision: caps["vision"].as_bool().unwrap_or(false) || mods.iter().any(|x| x == "image"),
                             audio: mods.iter().any(|x| x == "audio"),
+                            tts,
                             thinking: caps["thinking"].as_bool().unwrap_or(false),
                         });
                     }
@@ -154,11 +251,48 @@ impl Settings {
             Err(e) => self.models_error = format!("cannot fetch models: {e}"),
         }
     }
+    fn effective_auth(&self) -> String {
+        if self.provider == "custom" {
+            if self.auth_style.is_empty() { "x-api-key".into() } else { self.auth_style.clone() }
+        } else {
+            PROVIDER_PRESETS.iter().find(|p| p.0 == self.provider).map(|p| p.3.to_string()).unwrap_or_else(|| "x-api-key".into())
+        }
+    }
+    fn preset_supports_tts(&self) -> bool {
+        PROVIDER_PRESETS.iter().find(|p| p.0 == self.provider).map(|p| p.4).unwrap_or(true)
+    }
     fn brain_models(&self) -> Vec<String> {
-        self.models.iter().filter(|m| m.tools).map(|m| m.id.clone()).collect()
+        let flagged: Vec<String> = self.models.iter().filter(|m| m.tools).map(|m| m.id.clone()).collect();
+        if !flagged.is_empty() {
+            return flagged;
+        }
+        // providers without capability metadata: assume chat models support tools
+        if matches!(self.provider.as_str(), "openai" | "anthropic" | "gemini" | "openrouter" | "ollama" | "lmstudio" | "azure") {
+            self.models.iter().map(|m| m.id.clone()).collect()
+        } else {
+            flagged
+        }
+    }
+    fn tts_models(&self) -> Vec<String> {
+        self.models.iter().filter(|m| m.tts).map(|m| m.id.clone()).collect()
     }
     fn vision_models(&self) -> Vec<String> {
-        self.models.iter().filter(|m| m.vision && m.tools).map(|m| m.id.clone()).collect()
+        let flagged: Vec<String> = self.models.iter().filter(|m| m.vision && m.tools).map(|m| m.id.clone()).collect();
+        if !flagged.is_empty() {
+            return flagged;
+        }
+        // id-pattern heuristic for providers without capability metadata
+        let pats = ["gpt-4o", "gpt-5", "claude", "gemini", "llava", "qwen", "pixtral", "gemma", "vision", "internvl"];
+        let heur: Vec<String> = self.models.iter()
+            .filter(|m| pats.iter().any(|p| m.id.to_lowercase().contains(p)))
+            .map(|m| m.id.clone()).collect();
+        if !heur.is_empty() {
+            return heur;
+        }
+        if matches!(self.provider.as_str(), "ollama" | "lmstudio") {
+            return self.brain_models();
+        }
+        flagged
     }
     fn asr_models(&self) -> Vec<String> {
         self.models.iter().filter(|m| m.audio).map(|m| m.id.clone()).collect()
@@ -172,7 +306,10 @@ fn cli_locate(args: &[String]) -> i32 {
         eprintln!("usage: cheap-skydive locate-image <image> <target>");
         return 2;
     }
-    let cfg = locate::LocateConfig { api_key: load_api_key(), ..Default::default() };
+    let settings = Settings::load("");
+    let api_key = load_api_key_for(&settings.provider);
+    let (base_url, auth_style, cfg_key, _, _, _, _) = resolve_endpoints(&settings, &api_key);
+    let cfg = locate::LocateConfig { api_key: cfg_key, base_url, auth_style, ..Default::default() };
     let img = match image::open(&args[2]) {
         Ok(im) => im.to_rgb8(),
         Err(e) => {
@@ -295,11 +432,22 @@ fn cli_run(args: &[String]) -> i32 {
         return 2;
     }
     paths::ensure_dirs();
-    let api_key = load_api_key();
-    let settings = Settings::load(&api_key);
+    let mut settings = Settings::load("");
+    let api_key = load_api_key_for(&settings.provider);
+    if !api_key.is_empty() {
+        settings.fetch_models(&api_key);
+    }
+    let (base_url, auth_style, cfg_key, tts_base_url, tts_api_key, tts_auth_style, kiro_brain) =
+        resolve_endpoints(&settings, &api_key);
     let mut cfg = AgentConfig {
-        api_key,
-        base_url: settings.base_url.clone(),
+        api_key: cfg_key,
+        base_url,
+        auth_style,
+        tts_model: settings.tts_model.clone(),
+        tts_base_url,
+        tts_api_key,
+        tts_auth_style,
+        kiro_brain,
         brain_model: brain.unwrap_or_else(|| settings.brain_model.clone()),
         eye_model: eye.unwrap_or_else(|| settings.eye_model.clone()),
         switch_side: settings.switch_side,
@@ -486,8 +634,11 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         paths::ensure_dirs();
-        let api_key = load_api_key();
-        let settings = Settings::load(&api_key);
+        let mut settings = Settings::load("");
+        let api_key = load_api_key_for(&settings.provider);
+        if !api_key.is_empty() {
+            settings.fetch_models(&api_key);
+        }
         // App emblem shown in the top bar (same PNG the desktop icon is built from).
         let icon_tex = image::load_from_memory(include_bytes!("../assets/cheap-skydive-256.png")).ok().map(|im| {
             let rgb = im.to_rgb8();
@@ -582,9 +733,17 @@ impl App {
         };
         self.input.clear();
         let state = self.selected_state();
+        let (base_url, auth_style, cfg_key, tts_base_url, tts_api_key, tts_auth_style, kiro_brain) =
+            resolve_endpoints(&self.settings, &self.api_key);
         let cfg = AgentConfig {
-            api_key: self.api_key.trim().to_string(),
-            base_url: self.settings.base_url.clone(),
+            api_key: cfg_key,
+            base_url,
+            auth_style,
+            tts_model: self.settings.tts_model.clone(),
+            tts_base_url,
+            tts_api_key,
+            tts_auth_style,
+            kiro_brain,
             brain_model: self.settings.brain_model.clone(),
             eye_model: self.settings.eye_model.clone(),
             switch_side: self.settings.switch_side,
@@ -629,11 +788,12 @@ impl App {
             let api_key = self.api_key.clone();
             let base = self.settings.base_url.clone();
             let model = self.settings.asr_model.clone();
+            let auth_style = self.settings.effective_auth();
             let (tx, rx) = mpsc::channel();
             self.asr_rx = Some(rx);
             self.asr_busy = true;
             std::thread::spawn(move || {
-                let res = transcribe(&base, &api_key, &model, &path);
+                let res = transcribe(&base, &api_key, &auth_style, &model, &path);
                 let _ = tx.send(res);
             });
         } else {
@@ -1000,7 +1160,7 @@ impl App {
     }
 }
 
-fn transcribe(base_url: &str, api_key: &str, model: &str, wav: &Path) -> Result<String, String> {
+fn transcribe(base_url: &str, api_key: &str, auth_style: &str, model: &str, wav: &Path) -> Result<String, String> {
     let bytes = std::fs::read(wav).map_err(|e| format!("cannot read wav: {e}"))?;
     if bytes.len() < 200 {
         return Err("recording empty".into());
@@ -1013,7 +1173,7 @@ fn transcribe(base_url: &str, api_key: &str, model: &str, wav: &Path) -> Result<
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
     let resp = ureq::post(&url)
-        .set("X-API-Key", api_key)
+        .set(locate::auth_header_name(auth_style), &locate::auth_header_value(auth_style, api_key))
         .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
         .timeout(std::time::Duration::from_secs(120))
         .send_bytes(&body)
@@ -1436,11 +1596,51 @@ impl eframe::App for App {
         if self.settings_open {
             let mut open = true;
             egui::Window::new("Settings").open(&mut open).resizable(true).default_width(520.0).show(ctx, |ui| {
-                ui.strong("Provider: EVREN LLM gateway (OpenAI-compatible)");
+                ui.strong("Provider");
                 ui.horizontal(|ui| {
-                    ui.label("Base URL:");
-                    ui.add(egui::TextEdit::singleline(&mut self.settings.base_url).desired_width(380.0));
+                    ui.label("Provider:");
+                    let cur_label = PROVIDER_PRESETS.iter().find(|p| p.0 == self.settings.provider).map(|p| p.1).unwrap_or("Custom URL");
+                    egui::ComboBox::from_id_salt("provider-preset").selected_text(cur_label).show_ui(ui, |ui| {
+                        for (id, label, base, auth, _tts) in PROVIDER_PRESETS {
+                            if ui.selectable_label(self.settings.provider == *id, *label).clicked() {
+                                self.settings.provider = id.to_string();
+                                if *id != "custom" && *id != "kiro" {
+                                    self.settings.base_url = base.to_string();
+                                }
+                                if *id == "kiro" {
+                                    self.settings.brain_model = "kiro-agent".to_string();
+                                }
+                                self.settings.auth_style = auth.to_string();
+                                self.api_key = load_api_key_for(id);
+                                if *id != "kiro" && !self.api_key.is_empty() {
+                                    self.settings.fetch_models(&self.api_key);
+                                }
+                                self.settings.save();
+                            }
+                        }
+                    });
                 });
+                if self.settings.provider == "custom" || self.settings.provider == "azure" {
+                    ui.horizontal(|ui| {
+                        ui.label("Base URL:");
+                        ui.add(egui::TextEdit::singleline(&mut self.settings.base_url).desired_width(380.0));
+                    });
+                }
+                if self.settings.provider == "custom" {
+                    ui.horizontal(|ui| {
+                        ui.label("Auth style:");
+                        egui::ComboBox::from_id_salt("auth-style").selected_text(self.settings.auth_style.clone()).show_ui(ui, |ui| {
+                            for a in ["x-api-key", "bearer", "api-key", "anthropic"] {
+                                if ui.selectable_label(self.settings.auth_style == a, a).clicked() {
+                                    self.settings.auth_style = a.to_string();
+                                }
+                            }
+                        });
+                    });
+                }
+                if self.settings.provider == "kiro" {
+                    ui.small("Brain runs through the local kiro-cli binary (text mode, no tool calls); eyes/ASR/TTS use EVREN. Type a kiro model id in the brain field if desired.");
+                }
                 ui.horizontal(|ui| {
                     ui.label(format!("API key: {}", if self.api_key.is_empty() { "MISSING (~/.config/evren/keys.env)" } else { "ok (from ~/.config/evren/keys.env)" }));
                     if ui.small_button("Reload models").clicked() {
@@ -1487,6 +1687,23 @@ impl eframe::App for App {
                         }
                     });
                 });
+                {
+                    let tts = self.settings.tts_models();
+                    ui.horizontal(|ui| {
+                        ui.label("Speaking (TTS) model:");
+                        ui.add(egui::TextEdit::singleline(&mut self.settings.tts_model).desired_width(240.0));
+                        egui::ComboBox::from_id_salt("tts-model").selected_text("pick").show_ui(ui, |ui| {
+                            for m in &tts {
+                                if ui.selectable_label(&self.settings.tts_model == m, m).clicked() {
+                                    self.settings.tts_model = m.clone();
+                                }
+                            }
+                        });
+                    });
+                    if tts.is_empty() {
+                        ui.small("No TTS models listed for this provider — speaking falls back to EVREN voxcpm2 if an EVREN key is available.");
+                    }
+                }
                 ui.separator();
                 ui.strong("Vision locator knobs");
                 ui.horizontal(|ui| {
@@ -1530,7 +1747,7 @@ impl eframe::App for App {
                 }
             });
             ui.add_space(2.0);
-            ui.small(format!("brain: {} · eyes: {} · dictation: {}", self.settings.brain_model, self.settings.eye_model, self.settings.asr_model));
+            ui.small(format!("brain: {} · eyes: {} · dictation: {} · speaking: {}", self.settings.brain_model, self.settings.eye_model, self.settings.asr_model, self.settings.tts_model));
             ui.add_space(4.0);
         });
 

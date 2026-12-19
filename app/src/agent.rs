@@ -41,6 +41,16 @@ pub struct AgentConfig {
     pub append_to_existing: bool,
     /// Previous turns rendered as text, fed to planner + brain as context.
     pub continue_context: String,
+    pub auth_style: String,
+    pub tts_model: String,
+    /// TTS endpoint override (empty = use main provider). Lets speaking stay
+    /// on EVREN voxcpm2 when the main provider has no TTS.
+    pub tts_base_url: String,
+    pub tts_api_key: String,
+    pub tts_auth_style: String,
+    /// Route brain chat() calls through the local kiro-cli subprocess
+    /// (text-only, no tool calls) instead of HTTP.
+    pub kiro_brain: bool,
 }
 
 impl Default for AgentConfig {
@@ -61,6 +71,12 @@ impl Default for AgentConfig {
             focus_on_done: None,
             append_to_existing: false,
             continue_context: String::new(),
+            auth_style: "x-api-key".into(),
+            tts_model: "voxcpm2".into(),
+            tts_base_url: String::new(),
+            tts_api_key: String::new(),
+            tts_auth_style: String::new(),
+            kiro_brain: false,
         }
     }
 }
@@ -203,6 +219,7 @@ fn tool_schemas() -> Value {
         {"type": "function", "function": {"name": "ui_state", "description": "Dump the OS accessibility tree (AT-SPI): applications, windows and NAMED elements (buttons, links, entries, headings, page text incl. browser content) with screen extents @x,y WxH. Prefer this over see() for structured state. Optional 'app' substring filter (e.g. 'Edge', 'terminal'). Element centre = (x+W/2, y+H/2).", "parameters": {"type": "object", "properties": {"app": {"type": "string"}}, "required": []}}},
         {"type": "function", "function": {"name": "click_text", "description": "Click a UI element by its accessibility name (e.g. 'Press Me Button', 'Visit Example Link'): finds it in the AT-SPI tree and clicks via its native accessibility action, or returns its centre coordinates for click(x,y).", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "Exact or partial element name"}}, "required": ["text"]}}},
         {"type": "function", "function": {"name": "speak", "description": "Speak a short message aloud to the user via text-to-speech (EVREN voxcpm2), with a desktop notification as fallback. Use when you need the user (e.g. to log in) and cannot proceed alone.", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "Short message to speak (<=400 chars)"}}, "required": ["text"]}}},
+        {"type": "function", "function": {"name": "read_page", "description": "Read the loaded browser page's DOM text directly (CDP via remote-debugging port, AT-SPI document fallback) — no VLM needed. Optional url_contains filter, direction: 'down' (default, feeds/pagination downwards) or 'up' (load older chat messages, e.g. Teams), scrolls: how many scroll-and-collect rounds (default 8). Returns NO_PAGE_CONTENT when the window was launched without accessibility/remote-debugging flags — then fall back to see().", "parameters": {"type": "object", "properties": {"url_contains": {"type": "string"}, "direction": {"type": "string", "description": "'down' or 'up'"}, "scrolls": {"type": "integer"}}, "required": []}}},
         {"type": "function", "function": {"name": "run_python", "description": "Run a short Python snippet with subprocess (python3 -c, 60s timeout, DISPLAY=:0 and YDOTOOL_SOCKET=/tmp/.ydotool_socket set) and return its stdout+stderr. Fallback/workaround tool: e.g. use xdotool/wmctrl/ydotool via python, or compute something. Used when a built-in action does not work as intended.", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "Python source to execute"}}, "required": ["code"]}}},
         {"type": "function", "function": {"name": "done", "description": "Finish the task successfully and give the final answer to the user (what was done / the requested information). Call ONLY after you verified the result.", "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}}},
         {"type": "function", "function": {"name": "blocked", "description": "Stop and report that the task could not be completed. Use after ~2-3 failed attempts: say which tool/action did not work as intended, what you tried, any workaround you ran (e.g. a python script), and a note for debugging. Shown to the user as a failure report.", "parameters": {"type": "object", "properties": {"summary": {"type": "string", "description": "What failed, what was tried, workaround/next steps"}}, "required": ["summary"]}}}
@@ -212,7 +229,7 @@ fn tool_schemas() -> Value {
 fn system_prompt(cfg: &AgentConfig) -> String {
     format!(
         "You are a desktop automation agent controlling an Ubuntu (GNOME) desktop. You have NO eyes of your own: you act only through the tools below.\n\
-Tools: see, click(target), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), ui_state(app?), click_text(text), speak(text), done(summary).\n\
+Tools: see, click(target), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), ui_state(app?), click_text(text), speak(text), read_page(...), done(summary).\n\
 Rules:\n\
 - The FRAMEWORK ALREADY took an initial observation (AT-SPI ui_state tree + OS window list, plus a screenshot description only if the tree was insufficient) at the start: see it in the first user message — you do not need to call ui_state/see first if it is enough.\n\
 - `click(target=...)` does everything itself (screenshot -> eyes locate -> click). Do NOT ask for coordinates or call locate separately; just describe the element visually.\n\
@@ -221,6 +238,7 @@ Rules:\n\
 - `ui_state(app?)` dumps the AT-SPI accessibility tree: named elements (buttons, links, entries, headings, browser page text) with screen extents @x,y WxH — prefer it over see() for structured inspection, and click exact centres (x+W/2, y+H/2) or use `click_text(name)` (native accessibility click, falls back to centre coordinates). Browsers launched by open() have renderer accessibility enabled, so page content is included.\n\
 - Prefer EXISTING app/browser windows — they carry the user's logged-in sessions; open() reuses them and only launches a fresh browser when none is open. If ui_state shows a browser window with NO document/page content (accessibility off in that profile), fall back to see()/click(target) vision tools for that window.\n\
 - LOGIN WALLS: if a task needs a login you don't have (sign-in page/form, no active session), do NOT invent or type credentials. Call speak(\"<service>: please log in so I can continue\"), then wait(20) and re-check via ui_state/see; repeat speak+wait at most 2 more times; if still blocked, finish with blocked(summary=\"Waiting for the user to log in to <service>\").\n\
+- For browser page CONTENT prefer `read_page(url_contains?, direction?, scrolls?)`: reads actual DOM text via CDP (remote debugging on agent-launched Edge) with AT-SPI document fallback; direction='up' repeatedly scrolls the message container to load older messages (Teams-style pagination) and stitches batches. Use see() only when read_page reports NO_PAGE_CONTENT (window launched without flags) or for visual layout/canvas.\n\
 - After each action that changes the screen (click, type, press, open, wait) call see() to verify before acting further.\n\
 - The screen is 1920x1080.\n\
 - Teams is a PWA: open('teams'), wait ~10 s, see. To message: click the 'Chat' icon in the left sidebar, click the 'New chat' compose icon at the top of the chat list, type the name in the focused To: field, wait 3 s, see, click the suggestion (first suggestion is usually the user himself when marked '(You)'), then click the 'Type a message' box, type the text, press('Return').\n\
@@ -236,7 +254,68 @@ Brain model: {}. Vision model: {}. Max steps: {}.",
     )
 }
 
+/// Brain via local kiro-cli subprocess (non-interactive, no trusted tools).
+/// Returns an OpenAI-shaped response with plain-text content and no tool
+/// calls — the agent loop then treats it as a text reply, so desktop tools
+/// are not driven in this mode (eyes/TTS/ASR still use the HTTP provider).
+fn kiro_chat(cfg: &AgentConfig, messages: &[Value]) -> Result<(Value, f64), String> {
+    let mut prompt = String::new();
+    for m in messages {
+        let role = m["role"].as_str().unwrap_or("user");
+        let mut content = m["content"].as_str().unwrap_or("").to_string();
+        if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+            for tc in tcs {
+                content.push_str(&format!("\n[called {}({})]", tc["function"]["name"].as_str().unwrap_or(""), tc["function"]["arguments"].as_str().unwrap_or("")));
+            }
+        }
+        if !content.is_empty() {
+            prompt.push_str(&format!("{role}: {content}\n\n"));
+        }
+    }
+    prompt.push_str("Respond to the last message above concisely as plain text.");
+    let t0 = std::time::Instant::now();
+    let mut cmd = std::process::Command::new("timeout");
+    cmd.args(["180", "kiro-cli", "chat", "--no-interactive", "--trust-tools="]);
+    if !cfg.brain_model.is_empty() && cfg.brain_model != "kiro-agent" {
+        cmd.arg("--model").arg(&cfg.brain_model);
+    }
+    cmd.arg(&prompt).stderr(std::process::Stdio::null());
+    let out = cmd.output().map_err(|e| format!("kiro-cli failed to run: {e}"))?;
+    let dt = t0.elapsed().as_secs_f64();
+    // strip ANSI escapes, status lines ([tool]/[sandbox]...) and Summary trailer
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut clean = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for cc in chars.by_ref() {
+                    if cc.is_ascii_alphabetic() { break; }
+                }
+                continue;
+            }
+        }
+        clean.push(c);
+    }
+    let mut content_lines: Vec<&str> = Vec::new();
+    for line in clean.lines() {
+        let t = line.trim();
+        if t.starts_with('[') { continue; }
+        if t.starts_with("Summary:") { break; }
+        content_lines.push(line);
+    }
+    let content = content_lines.join("\n").trim().to_string();
+    if content.is_empty() {
+        return Err(format!("kiro-cli returned no text (exit {})", out.status.code().unwrap_or(-1)));
+    }
+    Ok((json!({"choices": [{"message": {"content": content}}], "usage": {"prompt_tokens": 0, "completion_tokens": 0}}), dt))
+}
+
 fn chat(cfg: &AgentConfig, messages: &mut Vec<Value>, tools: &Value) -> Result<(Value, f64), String> {
+    if cfg.kiro_brain {
+        return kiro_chat(cfg, messages);
+    }
     let body = json!({
         "model": cfg.brain_model,
         "max_tokens": 700,
@@ -248,7 +327,7 @@ fn chat(cfg: &AgentConfig, messages: &mut Vec<Value>, tools: &Value) -> Result<(
     let url = format!("{}/chat/completions", cfg.base_url);
     let t0 = std::time::Instant::now();
     let resp = ureq::post(&url)
-        .set("X-API-Key", &cfg.api_key)
+        .set(locate::auth_header_name(&cfg.auth_style), &locate::auth_header_value(&cfg.auth_style, &cfg.api_key))
         .set("Content-Type", "application/json")
         .timeout(std::time::Duration::from_secs(180))
         .send_json(body)
@@ -265,10 +344,18 @@ fn chat(cfg: &AgentConfig, messages: &mut Vec<Value>, tools: &Value) -> Result<(
 /// play the WAV locally. Returns true only if synthesis AND playback worked.
 fn speak_text(cfg: &AgentConfig, text: &str) -> bool {
     use std::io::Read as _;
-    let url = format!("{}/audio/speech", cfg.base_url.trim_end_matches('/'));
-    let body = json!({"model": "voxcpm2", "input": text, "voice": "default", "response_format": "wav"});
+    let (tts_base, tts_key, tts_style, tts_model) = if !cfg.tts_base_url.is_empty() {
+        (cfg.tts_base_url.clone(), cfg.tts_api_key.clone(),
+         if cfg.tts_auth_style.is_empty() { "x-api-key".to_string() } else { cfg.tts_auth_style.clone() },
+         if cfg.tts_model.is_empty() { "voxcpm2".to_string() } else { cfg.tts_model.clone() })
+    } else {
+        (cfg.base_url.clone(), cfg.api_key.clone(), cfg.auth_style.clone(),
+         if cfg.tts_model.is_empty() { "voxcpm2".to_string() } else { cfg.tts_model.clone() })
+    };
+    let url = format!("{}/audio/speech", tts_base.trim_end_matches('/'));
+    let body = json!({"model": tts_model, "input": text, "voice": "default", "response_format": "wav"});
     let resp = ureq::post(&url)
-        .set("X-API-Key", &cfg.api_key)
+        .set(locate::auth_header_name(&tts_style), &locate::auth_header_value(&tts_style, &tts_key))
         .set("Content-Type", "application/json")
         .timeout(std::time::Duration::from_secs(60))
         .send_json(body);
@@ -347,6 +434,7 @@ fn exec_tool(
     let eye_cfg = LocateConfig {
         api_key: cfg.api_key.clone(),
         base_url: cfg.base_url.clone(),
+        auth_style: cfg.auth_style.clone(),
         model: cfg.eye_model.clone(),
         upscale: cfg.upscale,
         switch_side: cfg.switch_side,
@@ -688,6 +776,25 @@ fn exec_tool(
             let txt: String = txt.chars().take(6000).collect();
             (txt, false)
         }
+        "read_page" => {
+            let helper = paths::page_helper_file();
+            let url_contains = args["url_contains"].as_str().unwrap_or("");
+            let direction = args["direction"].as_str().unwrap_or("down");
+            let scrolls = args["scrolls"].as_u64().unwrap_or(8).min(30);
+            let out = std::process::Command::new("timeout")
+                .args(["120", "python3"]).arg(&helper)
+                .arg(url_contains).arg(direction).arg(scrolls.to_string())
+                .output().map_err(|e| format!("cannot run page_read helper: {e}"))?;
+            let mut txt = String::from_utf8_lossy(&out.stdout).to_string();
+            if txt.trim().is_empty() {
+                txt = String::from_utf8_lossy(&out.stderr).to_string();
+            }
+            if txt.trim().is_empty() {
+                txt = format!("(no page output, exit code {})", out.status.code().unwrap_or(-1));
+            }
+            let txt: String = txt.chars().take(12000).collect();
+            (txt, false)
+        }
         "speak" => {
             let text_full = args["text"].as_str().ok_or("speak: missing text")?;
             let text: String = text_full.trim().chars().take(400).collect();
@@ -902,19 +1009,20 @@ pub fn spawn_agent(
         // Phase 0: the controller (a second brainstorm pass) writes a short plan for the executor.
         let mut plan = String::new();
         {
+            if !cfg.kiro_brain {
             let plan_body = json!({
                 "model": cfg.brain_model,
                 "max_tokens": 400,
                 "temperature": 0.0,
                 "messages": [
-                    {"role": "system", "content": "You are the planning controller of a desktop automation agent on Ubuntu GNOME. Do not call tools. Given a goal, write a short numbered plan (3-7 concrete steps) for an operator that can call: see(what?) (vision description / OCR text), click(target) (finds + clicks an element by visual description), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), ui_state(app?), click_text(text), speak(text), done(summary). Mention the exact sequence of tools: e.g. open('https://news.ycombinator.com'), wait 5, see(what='top posts'), done(summary). Be concise, no explanation."},
+                    {"role": "system", "content": "You are the planning controller of a desktop automation agent on Ubuntu GNOME. Do not call tools. Given a goal, write a short numbered plan (3-7 concrete steps) for an operator that can call: see(what?) (vision description / OCR text), click(target) (finds + clicks an element by visual description), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), ui_state(app?), click_text(text), speak(text), read_page(...), done(summary). Mention the exact sequence of tools: e.g. open('https://news.ycombinator.com'), wait 5, see(what='top posts'), done(summary). Be concise, no explanation."},
                     {"role": "user", "content": format!("Goal: {goal}{prev_ctx}")}
                 ]
             });
             let url = format!("{}/chat/completions", cfg.base_url);
             let plan_t0 = std::time::Instant::now();
             match ureq::post(&url)
-                .set("X-API-Key", &cfg.api_key)
+                .set(locate::auth_header_name(&cfg.auth_style), &locate::auth_header_value(&cfg.auth_style, &cfg.api_key))
                 .set("Content-Type", "application/json")
                 .timeout(std::time::Duration::from_secs(120))
                 .send_json(plan_body)
@@ -934,6 +1042,7 @@ pub fn spawn_agent(
                 Err(e) => {
                     log(&state, &repaint, LineKind::Error, format!("planner error: {e}"));
                 }
+            }
             }
         }
         if !plan.is_empty() {

@@ -120,6 +120,25 @@ pub fn atspi_helper_file() -> PathBuf {
     .clone()
 }
 
+/// The CDP/AT-SPI page-reading helper, likewise embedded.
+pub const PAGE_PY: &str = include_str!("../helpers/page_read.py");
+
+/// Materialise the embedded page-read helper into the cache dir (rewritten only when changed).
+pub fn page_helper_file() -> PathBuf {
+    static P: OnceLock<PathBuf> = OnceLock::new();
+    P.get_or_init(|| {
+        let dir = cache_dir().join("helpers");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("page_read.py");
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        if current != PAGE_PY {
+            let _ = std::fs::write(&path, PAGE_PY);
+        }
+        path
+    })
+    .clone()
+}
+
 /// Materialise the embedded screenshot helper into the cache dir (rewritten
 /// only when its content changed). Returns its path.
 pub fn helper_file() -> PathBuf {
