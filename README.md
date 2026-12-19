@@ -145,6 +145,28 @@ marker fails: the model cannot see the target and answers OK immediately).
 hybrid locator ~4.1 s, feedback refine ~2.3 s (3 calls), total ~6.4 s for the smallest
 buttons; hybrid alone lands 5-50 px away, feedback pulls within ~5-15 px.
 
+## Numbered-grid overlay experiment (2026-12-19, negative result)
+
+User-proposed variant: draw proportional numbered squares over the full
+screenshot (darker lines only, no context loss), VLM replies only with the
+cell number(s) containing the target, redraw finer grids inside the chosen
+cells until the cells are target-sized. Tested on the Blender small-icon
+targets (13x9 eye / 13x11 camera, `proto/grid_overlay.py`), 3 variants:
+
+| variant | result |
+|---|---|
+| full-image grid, 12x7 cells (~156px) | model answers `0` (icon invisible at full-screen scale) 3/3 |
+| macro 5x3 + inset zoom, 3x3 subdiv | 0/3 hits; landmark row guesses drift off-by-one row (best err 19px) |
+| macro 5x3 + inset, 2x2 subdiv, full-cell overlap | 0/3; round-0 `0` twice, then no-shrink abort |
+
+Hybrid baseline on the same targets: 1/3 hits, errs 5.4/25/53px, 8 calls, 4.4s
+(and historically hybrid+feedback refine lands within ~5-15px in ~6.4s).
+Stopping condition tested: cell short side <=14px (still misses 9px-tall icons:
+centre-of-cell error up to ~19px observed); abort on `0`/no-shrink. Verdict:
+not adopted — crop-based binary/2x2 decisions win because each round the
+target is *upscaled to visibility* before the model must judge it, whereas a
+context-preserved overlay asks the model to spot a 13px icon in a 1873px image.
+
 ## Rust input backend fix
 
 `ydotool` mouse motion/click is not picked up by the X server here (typing works);
