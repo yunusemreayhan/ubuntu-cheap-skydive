@@ -1,4 +1,4 @@
-//! Generic desktop agent: a tool-calling "brain" (deepseek-v4.1-flash) drives primitive tools
+//! Generic desktop agent: a tool-calling "brain" model (default qwen3.8-flash-next) drives primitive tools
 //! (screenshot+describe, locate, click, type, key, launch, wait, scroll, done).
 //! Vision work is done by a small VLM "eyes" model (qwen3-vl-30b) via the suite of tools.
 //! This module is the Rust port of the kiro/skydive-freeform experiment.
@@ -48,7 +48,7 @@ impl Default for AgentConfig {
         Self {
             api_key: String::new(),
             base_url: "https://evren-llmapi.ssyz.org.tr/v1".into(),
-            brain_model: "deepseek-v4.1-flash".into(),
+            brain_model: "qwen3.8-flash-next".into(),
             eye_model: "qwen3-vl-30b".into(),
             switch_side: 250,
             max_side: 100,

@@ -74,7 +74,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             base_url: "https://evren-llmapi.ssyz.org.tr/v1".into(),
-            brain_model: "deepseek-v4.1-flash".into(),
+            brain_model: "qwen3.8-flash-next".into(),
             eye_model: "qwen3-vl-30b".into(),
             asr_model: "qwen3-asr-1.7b".into(),
             switch_side: 250,
