@@ -1739,6 +1739,7 @@ fn main() -> eframe::Result<()> {
     paths::ensure_dirs();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1320.0, 900.0])
+        .with_app_id("com.github.yunusemreayhan.cheap-skydive")
         .with_title("Cheap Skydive");
     if let Ok(im) = image::load_from_memory(include_bytes!("../assets/cheap-skydive-256.png")) {
         let rgba = im.to_rgba8();

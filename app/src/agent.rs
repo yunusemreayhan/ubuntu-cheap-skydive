@@ -498,6 +498,11 @@ fn exec_tool(
                     return Ok((format!("'{n}' is ALREADY OPEN — focused the existing window: class={} \"{}\" (id={})", w.class, w.title, w.id), false));
                 }
             }
+            if matches!(n.as_str(), "edge" | "browser" | "microsoft edge")
+                && run_atspi_dump("Microsoft Edge", 3000).contains("frame")
+            {
+                return Ok((format!("'{n}' is ALREADY OPEN (Wayland window invisible to wmctrl, seen via AT-SPI) — do not launch another instance; use ui_state/see to interact with the existing (likely logged-in) window"), false));
+            }
             std::process::Command::new("bash")
                 .arg("-lc")
                 .arg(cmd)
@@ -526,7 +531,13 @@ fn exec_tool(
                     let _ = input::focus_window(&w.id);
                     (format!("launched '{n}' and focused its window: class={} \"{}\" (id={})", w.class, w.title, w.id), false)
                 }
-                None => (format!("launched '{n}' but no window appeared after 20s (check list_windows)"), false),
+                None => {
+                    if run_atspi_dump("Microsoft Edge", 3000).contains("frame") {
+                        (format!("launched '{n}' — its window exists but is Wayland-native (invisible to wmctrl/xdotool); use ui_state/see to interact with it"), false)
+                    } else {
+                        (format!("launched '{n}' but no window appeared after 20s (check list_windows)"), false)
+                    }
+                }
             }
         }
         "list_windows" => (input::window_report(), false),
@@ -674,7 +685,7 @@ fn exec_tool(
             if txt.trim().is_empty() {
                 txt = format!("(no AT-SPI output, exit code {})", out.status.code().unwrap_or(-1));
             }
-            let txt: String = txt.chars().take(12000).collect();
+            let txt: String = txt.chars().take(6000).collect();
             (txt, false)
         }
         "speak" => {

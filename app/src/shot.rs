@@ -12,6 +12,32 @@ fn wake_screen() {
     std::thread::sleep(std::time::Duration::from_millis(600));
 }
 
+fn grab_via_systemd(helper: &Path, out: &Path) -> Result<RgbImage, String> {
+    // Fallback: run the helper in a scope under user.slice. When the GUI was
+    // launched from its desktop file, child processes inherit the app's
+    // systemd slice and GNOME's screenshot portal can deny them (response
+    // code 2); the user slice is the same context as a shell launch, which
+    // the portal allows.
+    if let Some(p) = out.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let _ = std::fs::remove_file(out);
+    let out_s = out.to_string_lossy().to_string();
+    let output = Command::new("systemd-run")
+        .args(["--user", "--scope", "-q", "--collect", "--slice=user.slice", "python3"])
+        .arg(helper)
+        .arg(&out_s)
+        .output()
+        .map_err(|e| format!("failed to run screenshot helper via systemd-run: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "screenshot helper (systemd-run) failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(image::open(out).map_err(|e| format!("cannot open screenshot: {e}"))?.to_rgb8())
+}
+
 fn grab(helper: &Path, out: &Path) -> Result<RgbImage, String> {
     if let Some(p) = out.parent() {
         let _ = std::fs::create_dir_all(p);
@@ -33,13 +59,20 @@ fn grab(helper: &Path, out: &Path) -> Result<RgbImage, String> {
     Ok(img)
 }
 
+fn grab_with_fallback(helper: &Path, out: &Path) -> Result<RgbImage, String> {
+    match grab(helper, out) {
+        Ok(img) => Ok(img),
+        Err(e) => grab_via_systemd(helper, out).map_err(|e2| format!("{e}; fallback: {e2}")),
+    }
+}
+
 pub fn screenshot(helper: &Path, out: &Path) -> Result<RgbImage, String> {
     // Retry up to 3 times: the portal can fail instantly (error code 2, e.g.
     // transient/busy/locked screen) and a fully black frame means the
     // screen is asleep — wake and try again in both cases.
     let mut last_err = String::new();
     for attempt in 0..3 {
-        match grab(helper, out) {
+        match grab_with_fallback(helper, out) {
             Ok(img) => {
                 let dark = image::imageops::resize(&img, 32, 18, image::imageops::FilterType::Nearest)
                     .pixels()
