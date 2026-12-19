@@ -117,6 +117,10 @@ pub struct AgentState {
     pub credits: f64,
     #[serde(default)]
     pub elapsed_secs: f64,
+    /// Wall time spent in planner + brain HTTP calls (structured accounting
+    /// so tools_secs + brain_secs ~= elapsed_secs). 0 = old session.
+    #[serde(default)]
+    pub brain_secs: f64,
     #[serde(default)]
     pub source: String,
     #[serde(default)]
@@ -582,6 +586,7 @@ pub fn spawn_agent(
             s.completion_tokens = 0;
             s.credits = 0.0;
             s.elapsed_secs = 0.0;
+            s.brain_secs = 0.0;
             s.source = if cfg.source.is_empty() { "gui".into() } else { cfg.source.clone() };
             s.status = "starting agent...".into();
             s.brain_model = cfg.brain_model.clone();
@@ -667,6 +672,7 @@ pub fn spawn_agent(
                 ]
             });
             let url = format!("{}/chat/completions", cfg.base_url);
+            let plan_t0 = std::time::Instant::now();
             match ureq::post(&url)
                 .set("X-API-Key", &cfg.api_key)
                 .set("Content-Type", "application/json")
@@ -680,6 +686,7 @@ pub fn spawn_agent(
                             st.prompt_tokens += u["prompt_tokens"].as_u64().unwrap_or(0);
                             st.completion_tokens += u["completion_tokens"].as_u64().unwrap_or(0);
                             st.credits += usage_credits(u);
+                            st.brain_secs += plan_t0.elapsed().as_secs_f64();
                         }
                         plan = v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
                     }
@@ -722,6 +729,7 @@ pub fn spawn_agent(
                 s.prompt_tokens += u["prompt_tokens"].as_u64().unwrap_or(0);
                 s.completion_tokens += u["completion_tokens"].as_u64().unwrap_or(0);
                 s.credits += usage_credits(u);
+                s.brain_secs += dt;
             }
             let msg = &resp["choices"][0]["message"];
             let reasoning = msg.get("reasoning").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();

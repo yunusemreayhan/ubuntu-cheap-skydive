@@ -355,6 +355,8 @@ fn cli_run(args: &[String]) -> i32 {
             "started": s.started,
             "source": "cli",
             "elapsed_secs": s.elapsed_secs,
+            "tools_secs": s.tools.iter().map(|t| t.duration).sum::<f64>(),
+            "brain_secs": s.brain_secs,
             "tokens_in": s.prompt_tokens,
             "tokens_out": s.completion_tokens,
             "credits": s.credits,
@@ -370,7 +372,7 @@ fn cli_run(args: &[String]) -> i32 {
             println!("{} (tokens {}+{}, {:.4} CR)", s.status, s.prompt_tokens, s.completion_tokens, s.credits);
         }
     } else {
-        println!("-- final: {} (tokens {}+{}, {:.4} CR, took {:.1}s)", s.status, s.prompt_tokens, s.completion_tokens, s.credits, s.elapsed_secs);
+        println!("-- final: {} (tokens {}+{}, {:.4} CR, took {:.1}s = tools {:.1}s + brain {:.1}s)", s.status, s.prompt_tokens, s.completion_tokens, s.credits, s.elapsed_secs, s.tools.iter().map(|t| t.duration).sum::<f64>(), s.brain_secs);
         for t in &s.tools {
             println!("TOOL #{} {} {}({}) -> {:.1}s ok={} eyes={} tokens={}+{}", t.id, t.agent, t.name, t.args, t.duration, t.ok, t.eyes.len(), t.tokens_in, t.tokens_out);
         }
@@ -1231,6 +1233,28 @@ fn add_copy_menu(resp: &egui::Response, text: &str) {
     });
 }
 
+/// Brain/planner seconds for display: the structured counter on new
+/// sessions; for older ones, fall back to summing the `brain (12.3s):`
+/// latencies embedded in log lines (planner/untimed calls are lost there).
+fn display_brain_secs(s: &AgentState) -> f64 {
+    if s.brain_secs > 0.0 {
+        return s.brain_secs;
+    }
+    let mut sum = 0.0;
+    for l in &s.lines {
+        if l.kind == LineKind::Brain {
+            if let Some(rest) = l.text.strip_prefix("brain (") {
+                if let Some(end) = rest.find(')') {
+                    if let Ok(v) = rest[..end].parse::<f64>() {
+                        sum += v;
+                    }
+                }
+            }
+        }
+    }
+    sum
+}
+
 fn bubble(ui: &mut egui::Ui, text: &str, fill: egui::Color32, text_color: egui::Color32, right: bool) {
     let max_w = (ui.available_width() * 0.72).max(200.0);
     let mut label_resp: Option<egui::Response> = None;
@@ -1508,6 +1532,17 @@ impl eframe::App for App {
                     let thoughts: Vec<&str> = snapshot.lines.iter().filter(|l| l.kind == LineKind::Brain).map(|l| l.text.as_str()).collect();
                     let errors: Vec<&str> = snapshot.lines.iter().filter(|l| l.kind == LineKind::Error).map(|l| l.text.as_str()).collect();
                     let done_text: Vec<&str> = snapshot.lines.iter().filter(|l| l.kind == LineKind::Done).map(|l| l.text.as_str()).collect();
+                    let sum_tools: f64 = snapshot.tools.iter().map(|t| t.duration).sum();
+                    let brain_secs = display_brain_secs(&snapshot);
+                    let took_txt = if snapshot.elapsed_secs > 0.0 {
+                        if brain_secs > 0.0 {
+                            format!("{} (tools {:.1}s + brain {:.1}s)", fmt_dur(snapshot.elapsed_secs), sum_tools, brain_secs)
+                        } else {
+                            fmt_dur(snapshot.elapsed_secs)
+                        }
+                    } else {
+                        "…".to_string()
+                    };
                     let header = format!(
                         "⚙ Background actions — {} tools · {} thoughts · {} in / {} out tokens · {:.4} CR · took {}{}",
                         snapshot.tools.len(),
@@ -1515,7 +1550,7 @@ impl eframe::App for App {
                         snapshot.prompt_tokens,
                         snapshot.completion_tokens,
                         snapshot.credits,
-                        if snapshot.elapsed_secs > 0.0 { fmt_dur(snapshot.elapsed_secs) } else { "…".into() },
+                        took_txt,
                         if snapshot.running { format!(" · working step {}", snapshot.step) } else if !done_text.is_empty() { " · finished".into() } else if snapshot.status.contains("blocked") { " · blocked".into() } else { " · stopped".into() }
                     );
                     let mut head = egui::CollapsingHeader::new(egui::RichText::new(header).size(12.5));
@@ -1572,10 +1607,19 @@ impl eframe::App for App {
                     bubble(ui, &full, egui::Color32::from_rgb(90, 52, 24), egui::Color32::from_rgb(255, 210, 160), false);
                 }
                 if !snapshot.lines.is_empty() && snapshot.elapsed_secs > 0.0 {
-                    ui.small(format!(
-                        "took {} · {} tools · {} in / {} out tokens · {:.4} CR",
-                        fmt_dur(snapshot.elapsed_secs), snapshot.tools.len(), snapshot.prompt_tokens, snapshot.completion_tokens, snapshot.credits
-                    ));
+                    let sum_tools: f64 = snapshot.tools.iter().map(|t| t.duration).sum();
+                    let brain_secs = display_brain_secs(&snapshot);
+                    if brain_secs > 0.0 {
+                        ui.small(format!(
+                            "took {} · {} tools ({:.1}s) · brain {:.1}s · {} in / {} out tokens · {:.4} CR",
+                            fmt_dur(snapshot.elapsed_secs), snapshot.tools.len(), sum_tools, brain_secs, snapshot.prompt_tokens, snapshot.completion_tokens, snapshot.credits
+                        ));
+                    } else {
+                        ui.small(format!(
+                            "took {} · {} tools · {} in / {} out tokens · {:.4} CR",
+                            fmt_dur(snapshot.elapsed_secs), snapshot.tools.len(), snapshot.prompt_tokens, snapshot.completion_tokens, snapshot.credits
+                        ));
+                    }
                     ui.add_space(4.0);
                 }
                 ui.add_space(8.0);
