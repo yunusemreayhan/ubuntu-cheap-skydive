@@ -179,6 +179,8 @@ the elimination picks are high-variance: Rust port scored 0/5 and even
 overrode a correct hybrid hit with a wrong candidate (31px move). Verdict:
 detection stage is valuable, VLM candidate elimination is not yet reliable
 enough to override hybrid; ACE hook removed from the shipped locator.
+Full trial log (all algorithms, results, advisor consultations):
+[`docs/grounding_trials.md`](docs/grounding_trials.md).
 
 ## Rust input backend fix
 
