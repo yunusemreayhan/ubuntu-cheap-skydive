@@ -469,6 +469,30 @@ fn speak_text(cfg: &AgentConfig, text: &str) -> bool {
 }
 
 /// Run the AT-SPI dump helper and return its (truncated) stdout text.
+/// Does an open Edge window expose page content at all? "cdp" = remote
+/// debugging port answers, "at-spi" = document web in accessibility tree,
+/// "none" = window launched without accessibility/debug flags.
+fn edge_content_probe() -> &'static str {
+    if let Ok(resp) = ureq::get("http://127.0.0.1:9222/json/list").timeout(std::time::Duration::from_secs(2)).call() {
+        if resp.status() == 200 {
+            return "cdp";
+        }
+    }
+    if run_atspi_dump("Microsoft Edge", 4000).contains("document web") {
+        "at-spi"
+    } else {
+        "none"
+    }
+}
+
+fn edge_probe_suffix() -> String {
+    match edge_content_probe() {
+        "cdp" => " [page content exposed via CDP]".into(),
+        "at-spi" => " [page content exposed via AT-SPI]".into(),
+        _ => " [page content NOT exposed (window launched without accessibility/debug flags) — use see()/click(target) vision tools for this window, or open the URL in the agent browser for DOM reading]".into(),
+    }
+}
+
 fn run_atspi_dump(filter: &str, max_chars: usize) -> String {
     let helper = paths::atspi_helper_file();
     let mut cmd = std::process::Command::new("timeout");
@@ -675,13 +699,16 @@ fn exec_tool(
             for key in &match_keys {
                 if let Some(w) = input::find_windows(key).into_iter().next() {
                     let _ = input::focus_window(&w.id);
-                    return Ok((format!("'{n}' is ALREADY OPEN — focused the existing window: class={} \"{}\" (id={})", w.class, w.title, w.id), false));
+                    let suffix = if matches!(n.as_str(), "edge" | "browser" | "microsoft edge") { edge_probe_suffix() } else { String::new() };
+                    return Ok((format!("'{n}' is ALREADY OPEN — focused the existing window: class={} \"{}\" (id={}){suffix}", w.class, w.title, w.id), false));
                 }
             }
-            if matches!(n.as_str(), "edge" | "browser" | "microsoft edge")
-                && run_atspi_dump("Microsoft Edge", 3000).contains("frame")
-            {
-                return Ok((format!("'{n}' is ALREADY OPEN (Wayland window invisible to wmctrl, seen via AT-SPI) — do not launch another instance; use ui_state/see to interact with the existing (likely logged-in) window"), false));
+            if matches!(n.as_str(), "edge" | "browser" | "microsoft edge") {
+                let tree = run_atspi_dump("Microsoft Edge", 4000);
+                if tree.contains("frame") {
+                    let suffix = if tree.contains("document web") { "page content exposed via AT-SPI".to_string() } else { edge_probe_suffix() };
+                    return Ok((format!("'{n}' is ALREADY OPEN (Wayland window invisible to wmctrl, seen via AT-SPI) — do not launch another instance; use ui_state/see to interact with the existing (likely logged-in) window [{suffix}]"), false));
+                }
             }
             std::process::Command::new("bash")
                 .arg("-lc")
@@ -744,31 +771,40 @@ fn exec_tool(
                         && !ttl.contains("teams")
                 });
                 if let Some(w) = existing {
-                    let _ = input::focus_window(&w.id);
-                    std::thread::sleep(Duration::from_millis(300));
-                    input::key("ctrl+t")?;
-                    std::thread::sleep(Duration::from_millis(400));
-                    input::key("ctrl+l")?;
-                    std::thread::sleep(Duration::from_millis(200));
-                    input::type_text(&url)?;
-                    input::key("Return")?;
-                    std::thread::sleep(Duration::from_millis(800));
-                    return Ok((format!("opened URL {url} in a NEW TAB of the existing Microsoft Edge window ({} {:?}) — likely the logged-in default profile; note its page content may not be exposed via ui_state (accessibility off in that profile) — fall back to see()/click(target) if ui_state shows no document content", w.id, w.title), false));
-                }
-                // No Edge anywhere: launch the DEFAULT profile (keeps logins) with
-                // renderer accessibility + remote debugging enabled.
-                let cmd = format!("/opt/microsoft/msedge/microsoft-edge --ozone-platform=x11 --force-renderer-accessibility=full --remote-debugging-port=9222 --no-first-run --no-default-browser-check '{}'", url.replace('\'', "'\\''"));
-                std::process::Command::new("bash").arg("-lc").arg(&cmd)
-                    .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-                    .spawn().map_err(|e| format!("cannot open url: {e}"))?;
-                for _ in 0..40 {
-                    if let Some(w) = input::find_windows("Microsoft Edge").into_iter().next() {
+                    let probe = edge_content_probe();
+                    if probe != "none" {
                         let _ = input::focus_window(&w.id);
-                        break;
+                        std::thread::sleep(Duration::from_millis(300));
+                        input::key("ctrl+t")?;
+                        std::thread::sleep(Duration::from_millis(400));
+                        input::key("ctrl+l")?;
+                        std::thread::sleep(Duration::from_millis(200));
+                        input::type_text(&url)?;
+                        input::key("Return")?;
+                        std::thread::sleep(Duration::from_millis(800));
+                        let via = if probe == "cdp" { "CDP" } else { "AT-SPI" };
+                        return Ok((format!("opened URL {url} in a NEW TAB of the existing Microsoft Edge window ({} {:?}) — page content exposed via {via}; read it with read_page/ui_state", w.id, w.title), false));
                     }
-                    std::thread::sleep(Duration::from_millis(400));
+                    // Existing window exposes NO page content (launched without
+                    // accessibility/debug flags): fall through to the agent-profile
+                    // flagged launch below for DOM reading. The logged-in window
+                    // remains available via open('edge') + vision tools.
+                } else {
+                    // No Edge anywhere: launch the DEFAULT profile (keeps logins) with
+                    // renderer accessibility + remote debugging enabled.
+                    let cmd = format!("/opt/microsoft/msedge/microsoft-edge --ozone-platform=x11 --force-renderer-accessibility=full --remote-debugging-port=9222 --no-first-run --no-default-browser-check '{}'", url.replace('\'', "'\\''"));
+                    std::process::Command::new("bash").arg("-lc").arg(&cmd)
+                        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                        .spawn().map_err(|e| format!("cannot open url: {e}"))?;
+                    for _ in 0..40 {
+                        if let Some(w) = input::find_windows("Microsoft Edge").into_iter().next() {
+                            let _ = input::focus_window(&w.id);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                    return Ok((format!("launched Microsoft Edge (default profile, accessibility+remote-debugging on) at {url}; window focused — page content should be exposed via ui_state"), false));
                 }
-                return Ok((format!("launched Microsoft Edge (default profile, accessibility+remote-debugging on) at {url}; window focused — page content should be exposed via ui_state"), false));
             }
             if new_tab {
                 let cmd = format!("/opt/microsoft/msedge/microsoft-edge --ozone-platform=x11 --force-renderer-accessibility=full --user-data-dir=/home/ehnxnsm/.config/cheap-skydive-edge --no-first-run --no-default-browser-check --new-tab '{}'", url.replace('\'', "'\\''"));
