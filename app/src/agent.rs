@@ -214,7 +214,7 @@ fn system_prompt(cfg: &AgentConfig) -> String {
         "You are a desktop automation agent controlling an Ubuntu (GNOME) desktop. You have NO eyes of your own: you act only through the tools below.\n\
 Tools: see, click(target), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), ui_state(app?), click_text(text), speak(text), done(summary).\n\
 Rules:\n\
-- The FRAMEWORK ALREADY took an initial screenshot and OS window list at the start: see the automatic initial observation in the first user message — you do not need to call see first if it is enough.\n\
+- The FRAMEWORK ALREADY took an initial observation (AT-SPI ui_state tree + OS window list, plus a screenshot description only if the tree was insufficient) at the start: see it in the first user message — you do not need to call ui_state/see first if it is enough.\n\
 - `click(target=...)` does everything itself (screenshot -> eyes locate -> click). Do NOT ask for coordinates or call locate separately; just describe the element visually.\n\
 - Every screenshot includes the OS-level window list (class, title, geometry, [ACTIVE]).\n\
 - open(...) and open_url reuse/focus an existing window of that app instead of opening duplicates. windows() / focus(query) exist for explicit control.\n\
@@ -287,6 +287,29 @@ fn speak_text(cfg: &AgentConfig, text: &str) -> bool {
         }
     }
     false
+}
+
+/// Run the AT-SPI dump helper and return its (truncated) stdout text.
+fn run_atspi_dump(filter: &str, max_chars: usize) -> String {
+    let helper = paths::atspi_helper_file();
+    let mut cmd = std::process::Command::new("timeout");
+    cmd.args(["30", "python3"]).arg(&helper).arg("dump");
+    if !filter.is_empty() {
+        cmd.arg(filter);
+    }
+    match cmd.output() {
+        Ok(out) => {
+            let mut txt = String::from_utf8_lossy(&out.stdout).to_string();
+            if txt.trim().is_empty() {
+                let err = String::from_utf8_lossy(&out.stderr).to_string();
+                if !err.trim().is_empty() {
+                    txt = format!("atspi helper failed: {}", err.trim().chars().take(300).collect::<String>());
+                }
+            }
+            txt.chars().take(max_chars).collect()
+        }
+        Err(e) => format!("atspi helper failed to run: {e}"),
+    }
 }
 
 fn usage_credits(u: &Value) -> f64 {
@@ -784,7 +807,12 @@ pub fn spawn_agent(
         }
         std::thread::sleep(Duration::from_millis(400));
 
-        // Automatic initial observation: screenshot + OS window report BEFORE the brain asks anything.
+        // Automatic initial observation BEFORE the brain asks anything:
+        // AT-SPI ui_state tree first (free, exact names/coords, no VLM call);
+        // the screenshot+eyes description is now only a FALLBACK when the
+        // tree is insufficient (e.g. Blender/custom-rendered UIs with no
+        // accessibility tree, browser profiles launched without the
+        // accessibility flag, purely visual content).
         let mut init_obs = String::new();
         {
             let init_id = {
@@ -797,32 +825,52 @@ pub fn spawn_agent(
                     turn: cur_turn,
                     name: "auto_observe".into(),
                     args: "{}".into(),
-                    agent: format!("framework → eyes({})", cfg.eye_model),
+                    agent: "framework".into(),
                     in_progress: true,
                     ..Default::default()
                 });
                 id
             };
-            log(&state, &repaint, LineKind::Eyes, "auto initial observation (screenshot + OS window list)...");
+            log(&state, &repaint, LineKind::ToolResult, "auto initial observation (AT-SPI ui_state first, screenshot describe only if needed)...");
             let t0 = std::time::Instant::now();
+            let tree = run_atspi_dump("", 6000);
+            let interesting = tree.lines().filter(|l| {
+                ["push button", "toggle button", "link ", "entry", "heading", "document web", "menu item", "check menu item", "radio button", "combo box"]
+                    .iter().any(|m| l.contains(m))
+            }).count();
+            let has_doc = tree.contains("document web");
+            let sufficient = has_doc || interesting >= 15;
             let eyes_before = locate::eyes_totals();
-            match exec_tool("screenshot", &json!({}), &cfg, &state, &repaint, 0) {
-                Ok((txt, _)) => init_obs = txt,
-                Err(e) => init_obs = format!("initial screenshot failed: {e}"),
+            let mut shot: Option<PathBuf> = None;
+            let mut agent_label = "framework → atspi".to_string();
+            if sufficient {
+                init_obs = format!("AT-SPI UI STATE (accessibility tree; no screenshot VLM call needed):\n{tree}");
+                if !has_doc {
+                    init_obs.push_str("\nNOTE: no browser document/page content exposed in this tree (accessibility off in that profile or a non-browser app) — use see()/click(target) vision tools when you need page/visual content.");
+                }
+                init_obs.push_str(&format!("\n\n{}", input::window_report()));
+            } else {
+                agent_label = format!("framework → eyes({})", cfg.eye_model);
+                let partial: String = tree.chars().take(2000).collect();
+                match exec_tool("screenshot", &json!({}), &cfg, &state, &repaint, 0) {
+                    Ok((txt, _)) => init_obs = format!("AT-SPI UI STATE (partial):\n{partial}\n\nSCREENSHOT OBSERVATION:\n{txt}"),
+                    Err(e) => init_obs = format!("AT-SPI UI STATE (partial):\n{partial}\n\ninitial screenshot failed: {e}"),
+                }
+                shot = state.lock().unwrap().latest_screenshot.clone();
             }
             let dur = t0.elapsed().as_secs_f64();
             let eyes_after = locate::eyes_totals();
             let (d_in, d_out, d_cr) = (eyes_after.0 - eyes_before.0, eyes_after.1 - eyes_before.1, eyes_after.2 - eyes_before.2);
             {
                 let mut s = state.lock().unwrap();
-                let shot = s.latest_screenshot.clone();
                 s.prompt_tokens += d_in;
                 s.completion_tokens += d_out;
                 s.credits += d_cr;
                 if let Some(t) = s.tools.iter_mut().find(|t| t.id == init_id) {
+                    t.agent = agent_label;
                     t.result = init_obs.clone();
                     t.duration = dur;
-                    t.ok = !init_obs.starts_with("initial screenshot failed");
+                    t.ok = sufficient || !init_obs.contains("initial screenshot failed");
                     t.in_progress = false;
                     t.done = true;
                     t.screenshot = shot;
