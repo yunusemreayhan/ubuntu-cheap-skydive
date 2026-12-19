@@ -101,6 +101,25 @@ pub fn ensure_dirs() {
     let _ = std::fs::create_dir_all(shots_dir());
 }
 
+/// The AT-SPI tree helper, likewise embedded so installed binaries work anywhere.
+pub const ATSPI_PY: &str = include_str!("../helpers/atspi_tree.py");
+
+/// Materialise the embedded AT-SPI helper into the cache dir (rewritten only when changed).
+pub fn atspi_helper_file() -> PathBuf {
+    static P: OnceLock<PathBuf> = OnceLock::new();
+    P.get_or_init(|| {
+        let dir = cache_dir().join("helpers");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("atspi_tree.py");
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        if current != ATSPI_PY {
+            let _ = std::fs::write(&path, ATSPI_PY);
+        }
+        path
+    })
+    .clone()
+}
+
 /// Materialise the embedded screenshot helper into the cache dir (rewritten
 /// only when its content changed). Returns its path.
 pub fn helper_file() -> PathBuf {

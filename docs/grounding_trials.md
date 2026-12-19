@@ -216,6 +216,16 @@ if we can make alignment robust (see open ideas).
   roles/names/focused element with no vision at all — could make most of the
   above moot for apps that expose a11y (noted during brain-tool design;
   big win if it works under Wayland for target apps).
+  **Update 2026-12-19: implemented** as agent tools `ui_state`/`click_text`
+  (`app/helpers/atspi_tree.py`, GI Atspi bindings; no extra deps). Verified
+  live: gnome-terminal exposes full widget tree; Chromium page content
+  (heading/button/link/entry + extents) is exposed when launched with
+  `--force-renderer-accessibility=full` (now on agent Edge/Teams launches;
+  default-profile launches also get `--remote-debugging-port=9222`, and
+  existing logged-in Edge windows are preferred/reused). Blender exposes
+  **no AT-SPI tree at all** (custom-rendered UI) — VLM grounding remains the
+  only option there. `speak(text)` (EVREN voxcpm2 TTS) added for login-wall
+  pauses with desktop-notification fallback.
 - **Ensemble ACE+AFG vote**: if both identity methods agree on a candidate,
   accept; else hybrid. Costs +2 calls only on sibling-dense targets.
 

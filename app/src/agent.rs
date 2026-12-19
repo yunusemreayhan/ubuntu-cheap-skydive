@@ -200,6 +200,9 @@ fn tool_schemas() -> Value {
         {"type": "function", "function": {"name": "wait", "description": "Wait the given number of seconds (for loading).", "parameters": {"type": "object", "properties": {"seconds": {"type": "number"}}, "required": ["seconds"]}}},
         {"type": "function", "function": {"name": "windows", "description": "List all open desktop windows (class, title, geometry, which is active). Instant OS call, no vision model.", "parameters": {"type": "object", "properties": {}, "required": []}}},
         {"type": "function", "function": {"name": "focus", "description": "Bring an existing window to the front by matching part of its title or class.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}},
+        {"type": "function", "function": {"name": "ui_state", "description": "Dump the OS accessibility tree (AT-SPI): applications, windows and NAMED elements (buttons, links, entries, headings, page text incl. browser content) with screen extents @x,y WxH. Prefer this over see() for structured state. Optional 'app' substring filter (e.g. 'Edge', 'terminal'). Element centre = (x+W/2, y+H/2).", "parameters": {"type": "object", "properties": {"app": {"type": "string"}}, "required": []}}},
+        {"type": "function", "function": {"name": "click_text", "description": "Click a UI element by its accessibility name (e.g. 'Press Me Button', 'Visit Example Link'): finds it in the AT-SPI tree and clicks via its native accessibility action, or returns its centre coordinates for click(x,y).", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "Exact or partial element name"}}, "required": ["text"]}}},
+        {"type": "function", "function": {"name": "speak", "description": "Speak a short message aloud to the user via text-to-speech (EVREN voxcpm2), with a desktop notification as fallback. Use when you need the user (e.g. to log in) and cannot proceed alone.", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "Short message to speak (<=400 chars)"}}, "required": ["text"]}}},
         {"type": "function", "function": {"name": "run_python", "description": "Run a short Python snippet with subprocess (python3 -c, 60s timeout, DISPLAY=:0 and YDOTOOL_SOCKET=/tmp/.ydotool_socket set) and return its stdout+stderr. Fallback/workaround tool: e.g. use xdotool/wmctrl/ydotool via python, or compute something. Used when a built-in action does not work as intended.", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "Python source to execute"}}, "required": ["code"]}}},
         {"type": "function", "function": {"name": "done", "description": "Finish the task successfully and give the final answer to the user (what was done / the requested information). Call ONLY after you verified the result.", "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}}},
         {"type": "function", "function": {"name": "blocked", "description": "Stop and report that the task could not be completed. Use after ~2-3 failed attempts: say which tool/action did not work as intended, what you tried, any workaround you ran (e.g. a python script), and a note for debugging. Shown to the user as a failure report.", "parameters": {"type": "object", "properties": {"summary": {"type": "string", "description": "What failed, what was tried, workaround/next steps"}}, "required": ["summary"]}}}
@@ -209,12 +212,15 @@ fn tool_schemas() -> Value {
 fn system_prompt(cfg: &AgentConfig) -> String {
     format!(
         "You are a desktop automation agent controlling an Ubuntu (GNOME) desktop. You have NO eyes of your own: you act only through the tools below.\n\
-Tools: see, click(target), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), done(summary).\n\
+Tools: see, click(target), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), ui_state(app?), click_text(text), speak(text), done(summary).\n\
 Rules:\n\
 - The FRAMEWORK ALREADY took an initial screenshot and OS window list at the start: see the automatic initial observation in the first user message — you do not need to call see first if it is enough.\n\
 - `click(target=...)` does everything itself (screenshot -> eyes locate -> click). Do NOT ask for coordinates or call locate separately; just describe the element visually.\n\
 - Every screenshot includes the OS-level window list (class, title, geometry, [ACTIVE]).\n\
 - open(...) and open_url reuse/focus an existing window of that app instead of opening duplicates. windows() / focus(query) exist for explicit control.\n\
+- `ui_state(app?)` dumps the AT-SPI accessibility tree: named elements (buttons, links, entries, headings, browser page text) with screen extents @x,y WxH — prefer it over see() for structured inspection, and click exact centres (x+W/2, y+H/2) or use `click_text(name)` (native accessibility click, falls back to centre coordinates). Browsers launched by open() have renderer accessibility enabled, so page content is included.\n\
+- Prefer EXISTING app/browser windows — they carry the user's logged-in sessions; open() reuses them and only launches a fresh browser when none is open. If ui_state shows a browser window with NO document/page content (accessibility off in that profile), fall back to see()/click(target) vision tools for that window.\n\
+- LOGIN WALLS: if a task needs a login you don't have (sign-in page/form, no active session), do NOT invent or type credentials. Call speak(\"<service>: please log in so I can continue\"), then wait(20) and re-check via ui_state/see; repeat speak+wait at most 2 more times; if still blocked, finish with blocked(summary=\"Waiting for the user to log in to <service>\").\n\
 - After each action that changes the screen (click, type, press, open, wait) call see() to verify before acting further.\n\
 - The screen is 1920x1080.\n\
 - Teams is a PWA: open('teams'), wait ~10 s, see. To message: click the 'Chat' icon in the left sidebar, click the 'New chat' compose icon at the top of the chat list, type the name in the focused To: field, wait 3 s, see, click the suggestion (first suggestion is usually the user himself when marked '(You)'), then click the 'Type a message' box, type the text, press('Return').\n\
@@ -253,6 +259,34 @@ fn chat(cfg: &AgentConfig, messages: &mut Vec<Value>, tools: &Value) -> Result<(
     let dt = t0.elapsed().as_secs_f64();
     let v: Value = resp.into_json().map_err(|e| format!("bad brain JSON: {e}"))?;
     Ok((v, dt))
+}
+
+/// Speak `text` aloud via EVREN TTS (voxcpm2, OpenAI-style /audio/speech) and
+/// play the WAV locally. Returns true only if synthesis AND playback worked.
+fn speak_text(cfg: &AgentConfig, text: &str) -> bool {
+    use std::io::Read as _;
+    let url = format!("{}/audio/speech", cfg.base_url.trim_end_matches('/'));
+    let body = json!({"model": "voxcpm2", "input": text, "voice": "default", "response_format": "wav"});
+    let resp = ureq::post(&url)
+        .set("X-API-Key", &cfg.api_key)
+        .set("Content-Type", "application/json")
+        .timeout(std::time::Duration::from_secs(60))
+        .send_json(body);
+    let mut resp = match resp { Ok(r) => r, Err(_) => return false };
+    let mut bytes = Vec::new();
+    if resp.into_reader().read_to_end(&mut bytes).is_err() || bytes.is_empty() { return false; }
+    let path = std::env::temp_dir().join("cheap-skydive-speak.wav");
+    if std::fs::write(&path, &bytes).is_err() { return false; }
+    for player in ["pw-play", "paplay", "aplay"] {
+        if let Ok(mut child) = std::process::Command::new(player).arg(&path)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
+        {
+            if let Ok(st) = child.wait() {
+                if st.success() { return true; }
+            }
+        }
+    }
+    false
 }
 
 fn usage_credits(u: &Value) -> f64 {
@@ -425,11 +459,11 @@ fn exec_tool(
             let (match_keys, cmd) = match n.as_str() {
                 "teams" | "microsoft teams" | "ms teams" => (
                     vec!["teams", "ompifgpmddkgmclendfeacglnodjjndh"],
-                    "/opt/microsoft/msedge/microsoft-edge --user-data-dir=/home/ehnxnsm/.config/edge-auto-randevu --profile-directory=Default --app-id=ompifgpmddkgmclendfeacglnodjjndh '--app-url=https://teams.cloud.microsoft/?clientType=pwa' --ozone-platform=x11",
+                    "/opt/microsoft/msedge/microsoft-edge --user-data-dir=/home/ehnxnsm/.config/edge-auto-randevu --profile-directory=Default --app-id=ompifgpmddkgmclendfeacglnodjjndh '--app-url=https://teams.cloud.microsoft/?clientType=pwa' --ozone-platform=x11 --force-renderer-accessibility=full",
                 ),
                 "edge" | "browser" | "microsoft edge" => (
-                    vec!["cheap-skydive-edge"],
-                    "/opt/microsoft/msedge/microsoft-edge --ozone-platform=x11 --user-data-dir=/home/ehnxnsm/.config/cheap-skydive-edge --no-first-run --no-default-browser-check",
+                    vec!["cheap-skydive-edge", "Microsoft Edge"],
+                    "/opt/microsoft/msedge/microsoft-edge --ozone-platform=x11 --force-renderer-accessibility=full --remote-debugging-port=9222 --no-first-run --no-default-browser-check",
                 ),
                 "firefox" => (vec!["firefox"], "firefox"),
                 "terminal" => (vec!["terminal", "xterm"], "xterm -fa Monospace -fs 12 -bg black -fg white -T Terminal"),
@@ -487,8 +521,43 @@ fn exec_tool(
             let url = args["url"].as_str().ok_or("open_url: missing url")?.to_string();
             let new_tab = args["new_tab"].as_bool().unwrap_or(true);
             let edge_win = input::find_windows("cheap-skydive-edge").into_iter().next();
+            if new_tab && edge_win.is_none() {
+                // Prefer an existing (likely logged-in) Edge window: open a NEW TAB in it.
+                let existing = input::list_windows().into_iter().find(|w| {
+                    let cls = w.class.to_lowercase();
+                    let ttl = w.title.to_lowercase();
+                    (cls.contains("microsoft-edge") || cls.contains("msedge") || ttl.contains("microsoft edge"))
+                        && !ttl.contains("teams")
+                });
+                if let Some(w) = existing {
+                    let _ = input::focus_window(&w.id);
+                    std::thread::sleep(Duration::from_millis(300));
+                    input::key("ctrl+t")?;
+                    std::thread::sleep(Duration::from_millis(400));
+                    input::key("ctrl+l")?;
+                    std::thread::sleep(Duration::from_millis(200));
+                    input::type_text(&url)?;
+                    input::key("Return")?;
+                    std::thread::sleep(Duration::from_millis(800));
+                    return Ok((format!("opened URL {url} in a NEW TAB of the existing Microsoft Edge window ({} {:?}) — likely the logged-in default profile; note its page content may not be exposed via ui_state (accessibility off in that profile) — fall back to see()/click(target) if ui_state shows no document content", w.id, w.title), false));
+                }
+                // No Edge anywhere: launch the DEFAULT profile (keeps logins) with
+                // renderer accessibility + remote debugging enabled.
+                let cmd = format!("/opt/microsoft/msedge/microsoft-edge --ozone-platform=x11 --force-renderer-accessibility=full --remote-debugging-port=9222 --no-first-run --no-default-browser-check '{}'", url.replace('\'', "'\\''"));
+                std::process::Command::new("bash").arg("-lc").arg(&cmd)
+                    .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                    .spawn().map_err(|e| format!("cannot open url: {e}"))?;
+                for _ in 0..40 {
+                    if let Some(w) = input::find_windows("Microsoft Edge").into_iter().next() {
+                        let _ = input::focus_window(&w.id);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                return Ok((format!("launched Microsoft Edge (default profile, accessibility+remote-debugging on) at {url}; window focused — page content should be exposed via ui_state"), false));
+            }
             if new_tab {
-                let cmd = format!("/opt/microsoft/msedge/microsoft-edge --ozone-platform=x11 --user-data-dir=/home/ehnxnsm/.config/cheap-skydive-edge --no-first-run --no-default-browser-check --new-tab '{}'", url.replace('\'', "'\\''"));
+                let cmd = format!("/opt/microsoft/msedge/microsoft-edge --ozone-platform=x11 --force-renderer-accessibility=full --user-data-dir=/home/ehnxnsm/.config/cheap-skydive-edge --no-first-run --no-default-browser-check --new-tab '{}'", url.replace('\'', "'\\''"));
                 std::process::Command::new("bash")
                     .arg("-lc")
                     .arg(&cmd)
@@ -560,6 +629,40 @@ fn exec_tool(
             }
             input::scroll(ticks)?;
             (format!("scrolled {ticks} ticks"), false)
+        }
+        "ui_state" | "click_text" => {
+            let helper = paths::atspi_helper_file();
+            let mut cmd = std::process::Command::new("timeout");
+            cmd.args(["30", "python3"]).arg(&helper);
+            if name == "ui_state" {
+                cmd.arg("dump");
+                let filter = args["app"].as_str().unwrap_or("");
+                if !filter.is_empty() { cmd.arg(filter); }
+            } else {
+                let text = args["text"].as_str().ok_or("click_text: missing text")?;
+                cmd.arg("click").arg(text);
+            }
+            let out = cmd.output().map_err(|e| format!("cannot run atspi helper: {e}"))?;
+            let mut txt = String::from_utf8_lossy(&out.stdout).to_string();
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            if txt.trim().is_empty() && !err.trim().is_empty() {
+                txt = format!("atspi helper failed: {}", err.trim().chars().take(300).collect::<String>());
+            }
+            if txt.trim().is_empty() {
+                txt = format!("(no AT-SPI output, exit code {})", out.status.code().unwrap_or(-1));
+            }
+            let txt: String = txt.chars().take(12000).collect();
+            (txt, false)
+        }
+        "speak" => {
+            let text_full = args["text"].as_str().ok_or("speak: missing text")?;
+            let text: String = text_full.trim().chars().take(400).collect();
+            if speak_text(cfg, &text) {
+                (format!("Spoke aloud via TTS: {text}"), false)
+            } else {
+                let _ = std::process::Command::new("notify-send").arg("Cheap Skydive").arg(&text).status();
+                (format!("TTS unavailable; sent desktop notification instead: {text}"), false)
+            }
         }
         "done" => {
             let summary = args["summary"].as_str().unwrap_or("done").to_string();
@@ -745,7 +848,7 @@ pub fn spawn_agent(
                 "max_tokens": 400,
                 "temperature": 0.0,
                 "messages": [
-                    {"role": "system", "content": "You are the planning controller of a desktop automation agent on Ubuntu GNOME. Do not call tools. Given a goal, write a short numbered plan (3-7 concrete steps) for an operator that can call: see(what?) (vision description / OCR text), click(target) (finds + clicks an element by visual description), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), done(summary). Mention the exact sequence of tools: e.g. open('https://news.ycombinator.com'), wait 5, see(what='top posts'), done(summary). Be concise, no explanation."},
+                    {"role": "system", "content": "You are the planning controller of a desktop automation agent on Ubuntu GNOME. Do not call tools. Given a goal, write a short numbered plan (3-7 concrete steps) for an operator that can call: see(what?) (vision description / OCR text), click(target) (finds + clicks an element by visual description), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), ui_state(app?), click_text(text), speak(text), done(summary). Mention the exact sequence of tools: e.g. open('https://news.ycombinator.com'), wait 5, see(what='top posts'), done(summary). Be concise, no explanation."},
                     {"role": "user", "content": format!("Goal: {goal}{prev_ctx}")}
                 ]
             });

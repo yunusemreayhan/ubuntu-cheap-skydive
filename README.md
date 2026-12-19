@@ -250,7 +250,12 @@ Muse Glimmer 1.5, Cyberpunk 2077 on M5 Max, Gemini Helium, Ask HN: open models).
 
 Tools are now generic, high-level actions (the brain no longer sees coordinates or eyes sub-steps):
 `see(what?)`, `click(target|x,y)` (locate+click internally), `type(text)`, `press(key)`,
-`open(app|url)`, `scroll(ticks, target?)`, `wait(seconds)`, `windows()`, `focus(query)`, `done(summary)`.
+`open(app|url)`, `scroll(ticks, target?)`, `wait(seconds)`, `windows()`, `focus(query)`, `done(summary)`,
+plus `ui_state(app?)` / `click_text(text)` (AT-SPI accessibility tree incl. browser page content
+with exact element coordinates; agent Edge launches enable `--force-renderer-accessibility=full`,
+default-profile launches also `--remote-debugging-port=9222`; existing logged-in Edge windows are
+preferred and reused, with VLM `see()`/`click(target)` as fallback when a profile exposes no page
+content) and `speak(text)` (EVREN voxcpm2 TTS used to ask the user to log in at login walls).
 Old names are still accepted as aliases.
 
 `app/src/main.rs` is now a chat (SMS-like) window:
