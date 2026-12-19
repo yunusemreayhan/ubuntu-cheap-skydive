@@ -1232,7 +1232,12 @@ impl App {
                 self.pending_delete = None;
             }
             // Right-click -> Delete (immediate, the explicit menu is the confirmation).
+            let row_text = format!("{}\n{} · {}", m.title, m.sub, m.date_line);
             resp.context_menu(|ui| {
+                if ui.button("Copy").clicked() {
+                    copy_text_to_clipboard(ui.ctx(), &row_text);
+                    ui.close_menu();
+                }
                 if ui.button("Delete this conversation").clicked() {
                     *del = Some(m.idx);
                     ui.close_menu();
@@ -1726,20 +1731,27 @@ fn bubble(ui: &mut egui::Ui, text: &str, fill: egui::Color32, text_color: egui::
 fn render_tool_details(ui: &mut egui::Ui, t: &ToolEvent) {
     egui::Grid::new(format!("tool-grid-{}", t.id)).num_columns(2).show(ui, |ui| {
         ui.strong("Used by");
-        ui.label(&t.agent);
+        let r = ui.label(&t.agent);
+        add_copy_menu(&r, &t.agent);
         ui.end_row();
         ui.strong("Args");
-        ui.monospace(pretty_args(&t.args));
+        let pargs = pretty_args(&t.args);
+        let r = ui.monospace(pargs.clone());
+        add_copy_menu(&r, &pargs);
         ui.end_row();
         ui.strong("Duration");
-        ui.label(format!("{:.2}s {}", t.duration, if t.in_progress { "(running)" } else { "" }));
+        let dur_txt = format!("{:.2}s {}", t.duration, if t.in_progress { "(running)" } else { "" });
+        let r = ui.label(&dur_txt);
+        add_copy_menu(&r, &dur_txt);
         ui.end_row();
         ui.strong("Tokens");
-        ui.label(format!(
+        let tok_txt = format!(
             "{} in / {} out · {:.4} CR (eyes part{})",
             t.tokens_in, t.tokens_out, t.credits,
             if t.tokens_in == 0 && t.tokens_out == 0 { " n/a" } else { "" }
-        ));
+        );
+        let r = ui.label(&tok_txt);
+        add_copy_menu(&r, &tok_txt);
         ui.end_row();
     });
     if !t.eyes.is_empty() {
@@ -1747,7 +1759,8 @@ fn render_tool_details(ui: &mut egui::Ui, t: &ToolEvent) {
         ui.strong(format!("Eyes model steps ({} lines):", t.eyes.len()));
         egui::ScrollArea::vertical().id_salt(format!("eyes-{}", t.id)).max_height(90.0).show(ui, |ui| {
             for line in &t.eyes {
-                ui.monospace(egui::RichText::new(line).color(egui::Color32::from_rgb(160, 170, 200)).size(11.5));
+                let r = ui.monospace(egui::RichText::new(line).color(egui::Color32::from_rgb(160, 170, 200)).size(11.5));
+                add_copy_menu(&r, line);
             }
         });
     }
@@ -2084,6 +2097,7 @@ impl eframe::App for App {
                     .desired_rows(2)
                     .desired_width(ui.available_width() - 90.0);
                 let resp = ui.add(edit);
+                add_copy_menu(&resp, &self.input.clone());
                 let enter_send = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
                 if ui.add_enabled(!snapshot.running, egui::Button::new("Send")).clicked() || enter_send {
                     self.send_prompt(ctx);
@@ -2198,12 +2212,12 @@ impl eframe::App for App {
                             took_txt,
                             if seg_running { format!(" · working step {}", snapshot.step) } else if !done_text.is_empty() { " · finished".into() } else if snapshot.status.contains("blocked") && seg_i + 1 == nsegs { " · blocked".into() } else if seg_running { " · working".into() } else { " · stopped".into() }
                         );
-                        let mut head = egui::CollapsingHeader::new(egui::RichText::new(header).size(12.5));
+                        let mut head = egui::CollapsingHeader::new(egui::RichText::new(header.clone()).size(12.5));
                         head = head.id_salt(("activity", self.selected, seg_i));
                         if seg_running {
                             head = head.open(Some(true));
                         }
-                        head.show(ui, |ui| {
+                        let act_resp = head.show(ui, |ui| {
                             if seg_running {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
@@ -2230,16 +2244,37 @@ impl eframe::App for App {
                                     t.id, status, t.name, short_args, t.agent, t.duration,
                                     if t.eyes.is_empty() { String::new() } else { format!(" · {} eyes steps", t.eyes.len()) }
                                 );
-                                egui::CollapsingHeader::new(egui::RichText::new(hdr).monospace().size(12.0))
+                                let tool_resp = egui::CollapsingHeader::new(egui::RichText::new(hdr.clone()).monospace().size(12.0))
                                     .id_salt(("tool", self.selected, seg_i, t.id))
                                     .show(ui, |ui| {
                                         render_tool_details(ui, *t);
                                     });
+                                {
+                                    let hdr_c = hdr.clone();
+                                    let args_c = pretty_args(&t.args);
+                                    let res_c = t.result.clone();
+                                    tool_resp.header_response.context_menu(move |ui| {
+                                        if ui.button("Copy").clicked() {
+                                            copy_text_to_clipboard(ui.ctx(), &hdr_c);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Copy args").clicked() {
+                                            copy_text_to_clipboard(ui.ctx(), &args_c);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Copy result").clicked() {
+                                            copy_text_to_clipboard(ui.ctx(), &res_c);
+                                            ui.close_menu();
+                                        }
+                                    });
+                                }
                             }
                             for e in &errors {
-                                ui.colored_label(line_color(LineKind::Error), *e);
+                                let r = ui.colored_label(line_color(LineKind::Error), *e);
+                                add_copy_menu(&r, e);
                             }
                         });
+                        add_copy_menu(&act_resp.header_response, &header);
                     }
                     // --- final assistant answer bubble(s) for this turn ---
                     for l in seg_lines.iter().filter(|l| l.kind == LineKind::Done) {
@@ -2253,15 +2288,19 @@ impl eframe::App for App {
                     }
                     if seg_elapsed > 0.0 {
                         if seg_brain > 0.0 {
-                            ui.small(format!(
+                            let meta = format!(
                                 "took {} · {} tools ({:.1}s) · brain {:.1}s · {} in / {} out tokens · {:.4} CR",
                                 fmt_dur(seg_elapsed), seg_tools.len(), sum_tools, seg_brain, seg_tok_in, seg_tok_out, seg_cr
-                            ));
+                            );
+                            let r = ui.small(&meta);
+                            add_copy_menu(&r, &meta);
                         } else {
-                            ui.small(format!(
+                            let meta = format!(
                                 "took {} · {} tools · {} in / {} out tokens · {:.4} CR",
                                 fmt_dur(seg_elapsed), seg_tools.len(), seg_tok_in, seg_tok_out, seg_cr
-                            ));
+                            );
+                            let r = ui.small(&meta);
+                            add_copy_menu(&r, &meta);
                         }
                         ui.add_space(4.0);
                     }
