@@ -207,15 +207,17 @@ impl AgentState {
 
 /// Strip HTML to readable text: drop script/style, tags -> spaces/newlines, decode basic entities.
 fn html_to_text(html: &str) -> String {
+    // Drop navigation/boilerplate blocks first (menu bars, headers, footers,
+    // sidebars, TOC divs) so article content is not buried behind nav junk.
+    let html = strip_skip_blocks(html);
     let mut t = String::with_capacity(html.len());
     let bytes = html.as_bytes();
     let lower = html.to_ascii_lowercase();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            // skip script/style/noscript blocks entirely
             let mut skipped = false;
-            for tag in ["script", "style", "noscript"] {
+            for tag in ["script", "style", "noscript", "svg"] {
                 let open = format!("<{tag}");
                 if lower[i..].starts_with(&open) {
                     if let Some(rel) = lower[i..].find(&format!("</{tag}>")) {
@@ -226,19 +228,18 @@ fn html_to_text(html: &str) -> String {
                 }
             }
             if skipped { continue; }
-            match html[i..].find('>') {
+            match lower[i..].find('>') {
                 Some(rel) => { t.push(' '); i += rel + 1; }
                 None => break,
             }
         } else {
-            // copy one UTF-8 char
             let ch_len = utf8_len(bytes[i]);
             let end = (i + ch_len).min(bytes.len());
             t.push_str(&html[i..end]);
             i = end;
         }
     }
-    let mut out = t
+    let out = t
         .replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<")
         .replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'");
     // numeric entities &#123; / &#x1F600;
@@ -266,16 +267,74 @@ fn html_to_text(html: &str) -> String {
             } else { res.push('&'); res.push_str(&ent); }
         } else { res.push(c); }
     }
-    out = res;
-    // collapse whitespace per line, drop blank lines
-    out.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+    res.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+/// Remove whole `<script>`, `<style>`, `<nav>`, `<header>`, `<footer>`,
+/// `<aside>`, `<svg>` blocks and `<div id="toc">` tables of contents.
+fn strip_skip_blocks(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(gt_rel) = lower[i..].find('>') {
+                let tag_end = i + gt_rel + 1;
+                let raw_tag = lower[i + 1..tag_end - 1].trim();
+                let closing = raw_tag.starts_with('/');
+                let name: String = raw_tag.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>();
+                let skip_name = matches!(name.as_str(), "script" | "style" | "noscript" | "svg" | "nav" | "header" | "footer" | "aside");
+                let toc_div = name == "div" && (raw_tag.contains("id=\"toc\"") || raw_tag.contains("id='toc'") || raw_tag.contains("role=\"navigation\""));
+                let self_closing = raw_tag.ends_with('/');
+                if !closing && !name.is_empty() && (skip_name || toc_div) && !self_closing {
+                    let open_pat = format!("<{name}");
+                    let close_pat = format!("</{name}>");
+                    let mut depth = 1usize;
+                    let mut j = tag_end;
+                    while depth > 0 && j < lower.len() {
+                        let nxt_open = lower[j..].find(&open_pat).map(|x| j + x);
+                        let nxt_close = lower[j..].find(&close_pat).map(|x| j + x);
+                        match (nxt_open, nxt_close) {
+                            (Some(o), Some(cl)) if o < cl => {
+                                let after = o + open_pat.len();
+                                let boundary = after < lower.len() && matches!(lower.as_bytes()[after], b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r');
+                                if boundary {
+                                    if let Some(g) = lower[o..].find('>') {
+                                        let gt = o + g;
+                                        let selfc = lower[o..gt].trim_end().ends_with('/');
+                                        if !selfc { depth += 1; }
+                                        j = gt + 1;
+                                    } else { j = lower.len(); }
+                                } else { j = after; }
+                            }
+                            (_, Some(cl)) => { depth -= 1; j = cl + close_pat.len(); }
+                            _ => { j = lower.len(); }
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let next = lower[i..].find('<').map(|x| i + x).unwrap_or(html.len());
+        if next == i {
+            out.push('<');
+            i += 1;
+        } else {
+            out.push_str(&html[i..next]);
+            i = next;
+        }
+    }
+    out
 }
 
 fn utf8_len(b: u8) -> usize {
     if b < 0x80 { 1 } else if b >> 5 == 0b110 { 2 } else if b >> 4 == 0b1110 { 3 } else if b >> 3 == 0b11110 { 4 } else { 1 }
 }
 
-/// Fetch a URL and return extracted text, optionally only windows around `query` matches.
+/// Fetch a URL and return extracted text; with a query, return passages
+/// around occurrences of its meaningful terms (token match, not exact phrase).
 fn fetch_url_text(url: &str, query: &str) -> String {
     let resp = match ureq::get(url)
         .set("User-Agent", "Mozilla/5.0 (X11; Ubuntu; Linux x86_64) CheapSkydive/0.2")
@@ -295,34 +354,74 @@ fn fetch_url_text(url: &str, query: &str) -> String {
         html_to_text(&body)
     } else { body };
     let text: String = text.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
-    if query.is_empty() {
+    if query.trim().is_empty() {
         let head: String = text.chars().take(10000).collect();
         return format!("URL: {url}\n{head}");
     }
     let lower = text.to_ascii_lowercase();
-    let q = query.to_ascii_lowercase();
-    let mut windows: Vec<String> = Vec::new();
-    let mut pos = 0usize;
-    while windows.len() < 6 {
-        match lower[pos..].find(&q) {
-            Some(rel) => {
-                let m = pos + rel;
-                let start = text[..m].char_indices().rev().nth(700).map(|(ix, _)| ix).unwrap_or(0);
-                let end = text[m..].char_indices().nth(700).map(|(ix, _)| m + ix).unwrap_or(text.len());
-                windows.push(text[start..end].to_string());
-                pos = m + q.len();
-            }
-            None => break,
+    let stop: &[&str] = &["the","and","for","with","from","this","that","what","all","are","you","your","was","were","have","has","its","not","but","can","use","using","about","into","out","over","more","some","then","than","there","their","they","will","would","should","could","which","when","where","who","why","how","list","find","search","give","tell","one","two"];
+    let mut terms: Vec<String> = Vec::new();
+    for tok in query.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.len() >= 3 && !stop.contains(&tok) && !terms.iter().any(|t| t == tok) {
+            terms.push(tok.to_string());
         }
     }
-    if windows.is_empty() {
-        let head: String = text.chars().take(3000).collect();
-        return format!("URL: {url}\n(query '{query}' not found; first 3000 chars:)\n{head}");
+    let mut matches: Vec<(usize, usize)> = Vec::new(); // (byte pos, term index)
+    for (ti, term) in terms.iter().enumerate() {
+        let mut pos = 0usize;
+        let mut cnt = 0usize;
+        while cnt < 20 {
+            match lower[pos..].find(term.as_str()) {
+                Some(rel) => {
+                    let m = pos + rel;
+                    matches.push((m, ti));
+                    pos = m + term.len();
+                    cnt += 1;
+                }
+                None => break,
+            }
+        }
     }
-    format!("URL: {url}\n(query '{query}', {} match window(s))\n{}", windows.len(), windows.join("\n---\n"))
+    matches.sort_by_key(|&(p, _)| p);
+    let mut windows_out: Vec<(usize, usize, usize)> = Vec::new(); // (score, start, end)
+    let mut idx = 0usize;
+    while idx < matches.len() {
+        let first = matches[idx].0;
+        let mut last = first;
+        let mut hit_terms = vec![false; terms.len()];
+        hit_terms[matches[idx].1] = true;
+        idx += 1;
+        while idx < matches.len() && matches[idx].0.saturating_sub(last) < 1200 {
+            last = matches[idx].0;
+            hit_terms[matches[idx].1] = true;
+            idx += 1;
+        }
+        let score = hit_terms.iter().filter(|b| **b).count();
+        let start = text[..first].char_indices().rev().nth(299).map(|(i, _)| i).unwrap_or(0);
+        let end = text[last..].char_indices().nth(600).map(|(i, _)| last + i).unwrap_or(text.len());
+        windows_out.push((score, start, end));
+    }
+    if windows_out.is_empty() {
+        let head: String = text.chars().take(3000).collect();
+        return format!("URL: {url}\n(query terms {:?} not found; first 3000 chars:)\n{head}", terms);
+    }
+    windows_out.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut chosen: Vec<(usize, usize)> = Vec::new();
+    for (_, start, end) in windows_out {
+        if chosen.len() >= 6 { break; }
+        if chosen.iter().any(|&(s, e)| start < e && end > s) { continue; }
+        chosen.push((start, end));
+    }
+    chosen.sort_by_key(|&(s, _)| s);
+    let mut parts: Vec<String> = Vec::new();
+    for (start, end) in &chosen {
+        parts.push(text[*start..*end].to_string());
+    }
+    let joined = parts.join("\n---\n");
+    let capped: String = joined.chars().take(9000).collect();
+    format!("URL: {url}\n(query {:?} terms {:?}, {} passage(s))\n{capped}", query, terms, chosen.len())
 }
 
-/// Cap a tool result before it enters the brain's context (full text stays in the GUI record).
 fn cap_for_brain(text: &str) -> String {
     if text.chars().count() <= 12000 { return text.to_string(); }
     let head: String = text.chars().take(9000).collect();
@@ -370,6 +469,7 @@ Rules:\n\
 - Teams is a PWA: open('teams'), wait ~10 s, see. To message: click the 'Chat' icon in the left sidebar, click the 'New chat' compose icon at the top of the chat list, type the name in the focused To: field, wait 3 s, see, click the suggestion (first suggestion is usually the user himself when marked '(You)'), then click the 'Type a message' box, type the text, press('Return').\n\
 - In Teams if the To: field warns the contact info does not look right: click it, press ctrl+a, press BackSpace, type the name again, wait 2 s, then click the first suggestion.\n\
 - For web: open(url), wait 4-5 s, see/read, scroll + see for more. Use see(what='...') when you need actual page text to summarize.
+- ACT, DON'T NARRATE: never reply with only a description of what you plan to do (e.g. preparing to research); emit the actual tool call in the same turn. If you already have enough information, call done(summary=...).
 - RESEARCH / QUESTION goals (find out, list, summarize info): prefer `fetch_url(url, query)` for public pages — it fetches directly without a browser and, with a query term, returns only the relevant passages of a long page. Use read_page for pages already open / logged-in; use the browser search only to DISCOVER a URL, then fetch_url it. Budget your research: pick at most 3 sources, fetch each ONCE (query the key terms inside the page instead of fetching slices), then SYNTHESIZE and finish with done. Two sources that agree are enough — do NOT keep verifying with more sites/pages to chase perfect exhaustiveness, and do NOT probe random character offsets. If the goal is ambiguous, state your interpretation in 1-2 lines of the answer, answer THAT interpretation from your sources, and finish — do not spend steps researching which interpretation was meant. If after ~8 tool calls you already have enough to answer, answer now instead of fetching more.\n\
 - VERIFICATION IS MANDATORY: after every action verify via ui_state()/read_page()/windows()/see() and confirm it actually happened (e.g. message appears in the chat, URL loaded, file/print visible). Never call done() without confirming the result in structured state or a screenshot.\n\
 - If an action does not work (nothing changed / same error), do NOT loop forever: try at most 2-3 different approaches (rephrase target, focus window first, different tool). If a built-in tool is not working as intended (e.g. xdotool cannot type into a Wayland window), you may use run_python(code) as a LAST RESORT (max 3 calls per task, framework-enforced) and say so. Never use run_python to probe windows/processes (use windows()/ui_state()) or to fetch/scrape web pages (use fetch_url/read_page instead).\n\
@@ -535,17 +635,17 @@ fn kiro_chat(cfg: &AgentConfig, messages: &[Value]) -> Result<(Value, f64), Stri
     Ok((json!({"choices": [{"message": {"content": text}}], "usage": {"prompt_tokens": 0, "completion_tokens": 0}}), t0.elapsed().as_secs_f64()))
 }
 
-fn chat(cfg: &AgentConfig, messages: &mut Vec<Value>, tools: &Value) -> Result<(Value, f64), String> {
+fn chat(cfg: &AgentConfig, messages: &mut Vec<Value>, tools: &Value, tool_choice: &str) -> Result<(Value, f64), String> {
     if cfg.kiro_brain {
         return kiro_chat(cfg, messages);
     }
     let body = json!({
         "model": cfg.brain_model,
-        "max_tokens": 700,
+        "max_tokens": 1600,
         "temperature": 0.0,
         "messages": messages,
         "tools": tools,
-        "tool_choice": "auto"
+        "tool_choice": tool_choice
     });
     let url = format!("{}/chat/completions", cfg.base_url);
     let t0 = std::time::Instant::now();
@@ -596,6 +696,20 @@ fn speak_text(cfg: &AgentConfig, text: &str) -> bool {
 }
 
 /// Run the AT-SPI dump helper and return its (truncated) stdout text.
+/// Is the default Microsoft Edge profile currently owned by a running process?
+/// (Wayland-native Edge is invisible to wmctrl, and launching the same profile
+/// again just attaches to that process, ignoring accessibility/debug flags.)
+fn edge_default_profile_locked() -> bool {
+    let home = match std::env::var_os("HOME") { Some(h) => PathBuf::from(h), None => return false };
+    let lock = home.join(".config/microsoft-edge/SingletonLock");
+    if let Ok(target) = std::fs::read_link(&lock) {
+        if let Some(pid) = target.to_string_lossy().rsplit('-').next().and_then(|x| x.parse::<u32>().ok()) {
+            return std::path::Path::new(&format!("/proc/{pid}")).exists();
+        }
+    }
+    false
+}
+
 /// Does an open Edge window expose page content at all? "cdp" = remote
 /// debugging port answers, "at-spi" = document web in accessibility tree,
 /// "none" = window launched without accessibility/debug flags.
@@ -893,6 +1007,7 @@ fn exec_tool(
             let url = args["url"].as_str().ok_or("open_url: missing url")?.to_string();
             let new_tab = args["new_tab"].as_bool().unwrap_or(true);
             let edge_win = input::find_windows("cheap-skydive-edge").into_iter().next();
+            let mut unflagged_default_edge = false;
             if new_tab && edge_win.is_none() {
                 // Prefer an existing (likely logged-in) Edge window: open a NEW TAB in it.
                 let existing = input::list_windows().into_iter().find(|w| {
@@ -920,6 +1035,12 @@ fn exec_tool(
                     // accessibility/debug flags): fall through to the agent-profile
                     // flagged launch below for DOM reading. The logged-in window
                     // remains available via open('edge') + vision tools.
+                } else if edge_default_profile_locked() || run_atspi_dump("Microsoft Edge", 4000).contains("frame") {
+                    // An Edge is already running (Wayland-native / unflagged, likely on the
+                    // default profile). Re-launching the default profile would just attach
+                    // to it and ignore our accessibility/debug flags, so fall through to the
+                    // dedicated agent-profile browser (CDP + AT-SPI document access).
+                    unflagged_default_edge = true;
                 } else {
                     // No Edge anywhere: launch the DEFAULT profile (keeps logins) with
                     // renderer accessibility + remote debugging enabled.
@@ -938,7 +1059,7 @@ fn exec_tool(
                 }
             }
             if new_tab {
-                let cmd = format!("/opt/microsoft/msedge/microsoft-edge --ozone-platform=x11 --force-renderer-accessibility=full --user-data-dir=/home/ehnxnsm/.config/cheap-skydive-edge --no-first-run --no-default-browser-check --new-tab '{}'", url.replace('\'', "'\\''"));
+                let cmd = format!("/opt/microsoft/msedge/microsoft-edge --ozone-platform=x11 --force-renderer-accessibility=full --user-data-dir=/home/ehnxnsm/.config/cheap-skydive-edge --remote-debugging-port=9222 --no-first-run --no-default-browser-check '{}'", url.replace('\'', "'\\''"));
                 std::process::Command::new("bash")
                     .arg("-lc")
                     .arg(&cmd)
@@ -959,7 +1080,10 @@ fn exec_tool(
                     Some(w) => format!("reused the existing Edge window ({}) in a new tab", w.id),
                     None => "launched the agent's Edge window (new)".to_string(),
                 };
-                (format!("opened URL {url} in Microsoft Edge — {status}; window focused"), false)
+                let note = if unflagged_default_edge {
+                    " [existing default-profile Edge has no accessibility/debug exposure, so the URL was opened in the agent's separate Edge window where DOM/CDP reading works]"
+                } else { "" };
+                (format!("opened URL {url} in Microsoft Edge — {status}; window focused{note}"), false)
             } else {
                 let w = edge_win.ok_or("no Edge window is open; call open_url with new_tab=true or open_app('edge') first")?;
                 input::focus_window(&w.id)?;
@@ -1320,6 +1444,7 @@ pub fn spawn_agent(
         let mut run_python_calls: u32 = 0;
         let mut fetch_calls: u32 = 0;
         let mut no_tool_streak: u32 = 0;
+        let mut force_tool = false;
         for step_n in 0..cfg.max_steps {
             if state.lock().unwrap().stop {
                 break;
@@ -1331,8 +1456,21 @@ pub fn spawn_agent(
                 s.status = format!("brain step {} of {}", step_n + 1, cfg.max_steps);
             }
             repaint();
-            let (resp, dt) = match chat(&cfg, &mut messages, &tools) {
+            // OpenCode Go only accepts tool_choice=auto (rejects "required").
+            let choice = if force_tool && cfg.auth_style != "opencode-go" { "required" } else { "auto" };
+            force_tool = false;
+            let (resp, dt) = match chat(&cfg, &mut messages, &tools, choice) {
                 Ok(r) => r,
+                Err(e) if choice == "required" => {
+                    log(&state, &repaint, LineKind::Error, format!("brain rejected tool_choice=required ({e}); retrying auto"));
+                    match chat(&cfg, &mut messages, &tools, "auto") {
+                        Ok(r) => r,
+                        Err(e2) => {
+                            log(&state, &repaint, LineKind::Error, format!("brain error: {e2}"));
+                            break;
+                        }
+                    }
+                }
                 Err(e) => {
                     log(&state, &repaint, LineKind::Error, format!("brain error: {e}"));
                     break;
@@ -1366,14 +1504,15 @@ pub fn spawn_agent(
                     log(&state, &repaint, LineKind::Blocked, format!("BLOCKED: stalled — brain replied without a tool call 3 times in a row; last text: {}", content.chars().take(300).collect::<String>()));
                     break;
                 }
-                log(&state, &repaint, LineKind::Brain, "(no tool call; continuing)");
+                log(&state, &repaint, LineKind::Brain, "(no tool call; forcing a tool call)");
                 messages.push(json!({"role": "assistant", "content": content}));
                 let nudge = if no_tool_streak >= 2 {
-                    "STOP deliberating in plain text. NOW either call done(summary=<your final answer>) if you have enough information, or blocked(summary=...) if you cannot proceed. Do not reply with plain text again."
+                    "STOP narrating. You MUST call a tool now: done(summary=<final answer>) if you have enough information, blocked(summary=...) if you cannot proceed, otherwise the next research/tool action."
                 } else {
-                    "Continue: call a tool (screenshot, locate, click, ...) or done(summary=...)."
+                    "You replied with text only. Call the appropriate tool now (e.g. fetch_url, done, blocked) instead of describing what you will do."
                 };
                 messages.push(json!({"role": "user", "content": nudge}));
+                force_tool = true;
                 continue;
             }
             no_tool_streak = 0;
