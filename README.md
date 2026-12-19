@@ -330,8 +330,10 @@ and **Day**; the list then nests collapsible sections in that fixed order
 *December 2026 › 2026 · Week 51 › Sat 19 Dec 2026 › chats*, Weekday alone
 groups every Monday together, and no ticks means a flat list. The choice is
 saved with the settings. A level that would hold a single group (e.g. Weekday
-"Saturday" containing only "Sat 19 Dec") is skipped automatically — headers
-appear only where grouping actually branches, with no duplicate indents.
+"Saturday" containing only "Sat 19 Dec") is skipped when a header is already
+shown above it, so there are no duplicate indents — but the deepest enabled
+level always shows its header, so toggling a grouping on/off is always
+visible even when all chats fall on a single day.
 Deleting: the trash-can button on a row arms for 4 s
 (second click, now shown as a red **?**, confirms) — or right-click a row and choose
 *Delete this conversation*. **Delete all** sits at the top of the panel

@@ -836,17 +836,21 @@ impl App {
                 ka.cmp(&kb)
             });
         }
-        // Best practice: a level that does not split this set (a single group)
-        // carries no information — skip it entirely (no header, no extra
-        // indent). E.g. Weekday "Saturday" holding only the day "Sat 19 Dec",
-        // or a month/week containing a single day. Headers only appear where
-        // the grouping actually branches; rows still show their full date.
-        if groups.len() == 1 {
-            if dims.len() == 1 {
-                self.render_conv_list(ui, &items, del);
-            } else {
-                self.render_grouped(ui, items, &dims[1..], prefix, del);
-            }
+        // Best practice: an intermediate level that does not split this set
+        // (a single group) carries no information — skip it entirely (no
+        // header, no extra indent). E.g. Weekday "Saturday" holding only the
+        // day "Sat 19 Dec", or a month/week containing a single day.
+        // BUT if no header has been shown yet in this branch (prefix empty),
+        // the deepest enabled level always renders its header — otherwise
+        // with all chats on one day every toggle would look like a no-op.
+        // Symmetrically, a single-group leaf under an already-shown header
+        // (Saturday) renders rows directly instead of a duplicate day header.
+        if groups.len() == 1 && dims.len() > 1 {
+            self.render_grouped(ui, items, &dims[1..], prefix, del);
+            return;
+        }
+        if groups.len() == 1 && dims.len() == 1 && !prefix.is_empty() {
+            self.render_conv_list(ui, &items, del);
             return;
         }
         for (key, label, gitems) in groups {
@@ -911,7 +915,7 @@ impl App {
                 if changed {
                     self.settings.save();
                 }
-                ui.small("Checked dimensions nest in this order: Month › Week › Weekday › Day. Levels holding a single group are skipped automatically. None checked = flat list.");
+                ui.small("Checked dimensions nest in this order: Month › Week › Weekday › Day. A single-group level is skipped when a header already shows above it; the deepest level always shows. None checked = flat list.");
             });
         ui.separator();
 
