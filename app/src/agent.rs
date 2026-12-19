@@ -205,6 +205,131 @@ impl AgentState {
     }
 }
 
+/// Strip HTML to readable text: drop script/style, tags -> spaces/newlines, decode basic entities.
+fn html_to_text(html: &str) -> String {
+    let mut t = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let lower = html.to_ascii_lowercase();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // skip script/style/noscript blocks entirely
+            let mut skipped = false;
+            for tag in ["script", "style", "noscript"] {
+                let open = format!("<{tag}");
+                if lower[i..].starts_with(&open) {
+                    if let Some(rel) = lower[i..].find(&format!("</{tag}>")) {
+                        i += rel + tag.len() + 3;
+                    } else { i = bytes.len(); }
+                    skipped = true;
+                    break;
+                }
+            }
+            if skipped { continue; }
+            match html[i..].find('>') {
+                Some(rel) => { t.push(' '); i += rel + 1; }
+                None => break,
+            }
+        } else {
+            // copy one UTF-8 char
+            let ch_len = utf8_len(bytes[i]);
+            let end = (i + ch_len).min(bytes.len());
+            t.push_str(&html[i..end]);
+            i = end;
+        }
+    }
+    let mut out = t
+        .replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<")
+        .replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'");
+    // numeric entities &#123; / &#x1F600;
+    let mut res = String::with_capacity(out.len());
+    let mut chars = out.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            let mut ent = String::new();
+            let mut got = false;
+            for c2 in chars.by_ref() {
+                if c2 == ';' { got = true; break; }
+                ent.push(c2);
+                if ent.len() > 10 { break; }
+            }
+            if got {
+                let decoded = if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else if let Some(dec) = ent.strip_prefix('#') {
+                    dec.parse::<u32>().ok().and_then(char::from_u32)
+                } else { None };
+                match decoded {
+                    Some(d) => { res.push(d); continue; }
+                    None => { res.push('&'); res.push_str(&ent); res.push(';'); continue; }
+                }
+            } else { res.push('&'); res.push_str(&ent); }
+        } else { res.push(c); }
+    }
+    out = res;
+    // collapse whitespace per line, drop blank lines
+    out.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+fn utf8_len(b: u8) -> usize {
+    if b < 0x80 { 1 } else if b >> 5 == 0b110 { 2 } else if b >> 4 == 0b1110 { 3 } else if b >> 3 == 0b11110 { 4 } else { 1 }
+}
+
+/// Fetch a URL and return extracted text, optionally only windows around `query` matches.
+fn fetch_url_text(url: &str, query: &str) -> String {
+    let resp = match ureq::get(url)
+        .set("User-Agent", "Mozilla/5.0 (X11; Ubuntu; Linux x86_64) CheapSkydive/0.2")
+        .timeout(std::time::Duration::from_secs(30))
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => {
+            let body: String = r.into_string().unwrap_or_default();
+            return format!("ERROR: fetch_url {url} -> HTTP {code}: {}", body.chars().take(300).collect::<String>());
+        }
+        Err(e) => return format!("ERROR: fetch_url {url} failed: {e}"),
+    };
+    let ctype = resp.header("content-type").unwrap_or("").to_string();
+    let body: String = resp.into_string().unwrap_or_default();
+    let text = if ctype.contains("html") || body.trim_start().starts_with('<') {
+        html_to_text(&body)
+    } else { body };
+    let text: String = text.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
+    if query.is_empty() {
+        let head: String = text.chars().take(10000).collect();
+        return format!("URL: {url}\n{head}");
+    }
+    let lower = text.to_ascii_lowercase();
+    let q = query.to_ascii_lowercase();
+    let mut windows: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    while windows.len() < 6 {
+        match lower[pos..].find(&q) {
+            Some(rel) => {
+                let m = pos + rel;
+                let start = text[..m].char_indices().rev().nth(700).map(|(ix, _)| ix).unwrap_or(0);
+                let end = text[m..].char_indices().nth(700).map(|(ix, _)| m + ix).unwrap_or(text.len());
+                windows.push(text[start..end].to_string());
+                pos = m + q.len();
+            }
+            None => break,
+        }
+    }
+    if windows.is_empty() {
+        let head: String = text.chars().take(3000).collect();
+        return format!("URL: {url}\n(query '{query}' not found; first 3000 chars:)\n{head}");
+    }
+    format!("URL: {url}\n(query '{query}', {} match window(s))\n{}", windows.len(), windows.join("\n---\n"))
+}
+
+/// Cap a tool result before it enters the brain's context (full text stays in the GUI record).
+fn cap_for_brain(text: &str) -> String {
+    if text.chars().count() <= 12000 { return text.to_string(); }
+    let head: String = text.chars().take(9000).collect();
+    let tail: String = text.chars().rev().take(2000).collect::<String>().chars().rev().collect();
+    format!("{head}\n...[middle truncated for context; full result visible/copyable in the GUI record]...\n{tail}")
+}
+
 fn tool_schemas() -> Value {
     json!([
         {"type": "function", "function": {"name": "see", "description": "Take a screenshot and have the vision model look at it. Without 'what': a short description of what is on screen (windows, focus, dialogs, fields). With 'what': OCR-style extraction of the relevant visible text (titles, list items, article text).", "parameters": {"type": "object", "properties": {"what": {"type": "string", "description": "Optional: what text/content to focus on"}}, "required": []}}},
@@ -220,7 +345,8 @@ fn tool_schemas() -> Value {
         {"type": "function", "function": {"name": "click_text", "description": "Click a UI element by its accessibility name (e.g. 'Press Me Button', 'Visit Example Link'): finds it in the AT-SPI tree and clicks via its native accessibility action, or returns its centre coordinates for click(x,y).", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "Exact or partial element name"}}, "required": ["text"]}}},
         {"type": "function", "function": {"name": "speak", "description": "Speak a short message aloud to the user via text-to-speech (EVREN voxcpm2), with a desktop notification as fallback. Use when you need the user (e.g. to log in) and cannot proceed alone.", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "Short message to speak (<=400 chars)"}}, "required": ["text"]}}},
         {"type": "function", "function": {"name": "read_page", "description": "Read the loaded browser page's DOM text directly (CDP via remote-debugging port, AT-SPI document fallback) — no VLM needed. Optional url_contains filter, direction: 'down' (default, feeds/pagination downwards) or 'up' (load older chat messages, e.g. Teams), scrolls: how many scroll-and-collect rounds (default 8). Returns NO_PAGE_CONTENT when the window was launched without accessibility/remote-debugging flags — then fall back to see().", "parameters": {"type": "object", "properties": {"url_contains": {"type": "string"}, "direction": {"type": "string", "description": "'down' or 'up'"}, "scrolls": {"type": "integer"}}, "required": []}}},
-        {"type": "function", "function": {"name": "run_python", "description": "Run a short Python snippet with subprocess (python3 -c, 60s timeout, DISPLAY=:0 and YDOTOOL_SOCKET=/tmp/.ydotool_socket set) and return its stdout+stderr. LAST-RESORT fallback only (max 3 calls per task, framework-enforced): e.g. a Wayland-capable input workaround when xdotool cannot reach a window. Never use it to probe windows/processes (use windows()/ui_state()) or for repeated web scraping (use read_page/see()+scroll; at most one comprehensive fetch).", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "Python source to execute"}}, "required": ["code"]}}},
+        {"type": "function", "function": {"name": "fetch_url", "description": "Fetch a public web page directly (no browser needed) and return its readable text — HTML stripped to text. Pass 'query' to get only the passages around that term (up to 6 windows), which is the efficient way to mine a long page; without a query you get the first ~10000 chars. Budget: max 6 calls per task (framework-enforced). PREFERRED for research/public pages; use read_page instead for logged-in or interactive pages.", "parameters": {"type": "object", "properties": {"url": {"type": "string", "description": "http(s) URL to fetch"}, "query": {"type": "string", "description": "Optional term; returns passages around matches"}}, "required": ["url"]}}},
+        {"type": "function", "function": {"name": "run_python", "description": "Run a short Python snippet with subprocess (python3 -c, 60s timeout, DISPLAY=:0 and YDOTOOL_SOCKET=/tmp/.ydotool_socket set) and return its stdout+stderr. LAST-RESORT fallback only (max 3 calls per task, framework-enforced): e.g. a Wayland-capable input workaround when xdotool cannot reach a window. Never use it to probe windows/processes (use windows()/ui_state()) or for web fetching/scraping (use fetch_url(url, query) for public pages, read_page for logged-in pages).", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "Python source to execute"}}, "required": ["code"]}}},
         {"type": "function", "function": {"name": "done", "description": "Finish the task successfully and give the final answer to the user (what was done / the requested information). Call ONLY after you verified the result.", "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}}},
         {"type": "function", "function": {"name": "blocked", "description": "Stop and report that the task could not be completed. Use after ~2-3 failed attempts: say which tool/action did not work as intended, what you tried, any workaround you ran (e.g. a python script), and a note for debugging. Shown to the user as a failure report.", "parameters": {"type": "object", "properties": {"summary": {"type": "string", "description": "What failed, what was tried, workaround/next steps"}}, "required": ["summary"]}}}
     ])
@@ -229,7 +355,7 @@ fn tool_schemas() -> Value {
 fn system_prompt(cfg: &AgentConfig) -> String {
     format!(
         "You are a desktop automation agent controlling an Ubuntu (GNOME) desktop. You have NO eyes of your own: you act only through the tools below.\n\
-Tools: see, click(target), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), ui_state(app?), click_text(text), speak(text), read_page(...), done(summary).\n\
+Tools: see, click(target), type(text), press(key), open(app|url), scroll(ticks, target?), wait(seconds), windows(), focus(query), ui_state(app?), click_text(text), speak(text), read_page(...), fetch_url(url, query?), done(summary).\n\
 Rules:\n\
 - The FRAMEWORK ALREADY took an initial observation (AT-SPI ui_state tree + OS window list, plus a screenshot description only if the tree was insufficient) at the start: see it in the first user message — you do not need to call ui_state/see first if it is enough.\n\
 - `click(target=...)` does everything itself (screenshot -> eyes locate -> click). Do NOT ask for coordinates or call locate separately; just describe the element visually.\n\
@@ -243,9 +369,10 @@ Rules:\n\
 - The screen is 1920x1080.\n\
 - Teams is a PWA: open('teams'), wait ~10 s, see. To message: click the 'Chat' icon in the left sidebar, click the 'New chat' compose icon at the top of the chat list, type the name in the focused To: field, wait 3 s, see, click the suggestion (first suggestion is usually the user himself when marked '(You)'), then click the 'Type a message' box, type the text, press('Return').\n\
 - In Teams if the To: field warns the contact info does not look right: click it, press ctrl+a, press BackSpace, type the name again, wait 2 s, then click the first suggestion.\n\
-- For web: open(url), wait 4-5 s, see/read, scroll + see for more. Use see(what='...') when you need actual page text to summarize.\n\
+- For web: open(url), wait 4-5 s, see/read, scroll + see for more. Use see(what='...') when you need actual page text to summarize.
+- RESEARCH / QUESTION goals (find out, list, summarize info): prefer `fetch_url(url, query)` for public pages — it fetches directly without a browser and, with a query term, returns only the relevant passages of a long page. Use read_page for pages already open / logged-in; use the browser search only to DISCOVER a URL, then fetch_url it. Budget your research: pick at most 3 sources, fetch each ONCE (query the key terms inside the page instead of fetching slices), then SYNTHESIZE and finish with done. Two sources that agree are enough — do NOT keep verifying with more sites/pages to chase perfect exhaustiveness, and do NOT probe random character offsets. If the goal is ambiguous, state your interpretation in 1-2 lines of the answer, answer THAT interpretation from your sources, and finish — do not spend steps researching which interpretation was meant. If after ~8 tool calls you already have enough to answer, answer now instead of fetching more.\n\
 - VERIFICATION IS MANDATORY: after every action verify via ui_state()/read_page()/windows()/see() and confirm it actually happened (e.g. message appears in the chat, URL loaded, file/print visible). Never call done() without confirming the result in structured state or a screenshot.\n\
-- If an action does not work (nothing changed / same error), do NOT loop forever: try at most 2-3 different approaches (rephrase target, focus window first, different tool). If a built-in tool is not working as intended (e.g. xdotool cannot type into a Wayland window), you may use run_python(code) as a LAST RESORT (max 3 calls per task, framework-enforced) and say so. Never use run_python to probe windows/processes (use windows()/ui_state()) or for repeated web scraping: if browser tools cannot read a page after 2 attempts, make ONE comprehensive urllib fetch+extraction; otherwise prefer read_page/see() with scroll for browser content.\n\
+- If an action does not work (nothing changed / same error), do NOT loop forever: try at most 2-3 different approaches (rephrase target, focus window first, different tool). If a built-in tool is not working as intended (e.g. xdotool cannot type into a Wayland window), you may use run_python(code) as a LAST RESORT (max 3 calls per task, framework-enforced) and say so. Never use run_python to probe windows/processes (use windows()/ui_state()) or to fetch/scrape web pages (use fetch_url/read_page instead).\n\
 - If you still cannot do it: call blocked(summary=...) with a clear report: which tool did not work as intended, what you tried (~attempts count), what workaround you ran (e.g. python script), and a hint for later debugging (e.g. 'needs a Wayland-capable input tool'). Do not call done for failure — use blocked.\n\
 - A planning controller gave you a suggested plan at the start; follow it, adapt if reality differs. Be concise in your reasoning.\n\
 - Finish with done(summary=...) containing the final answer for the user, or blocked(summary=...) if you failed.\n\
@@ -516,7 +643,11 @@ fn run_atspi_dump(filter: &str, max_chars: usize) -> String {
 }
 
 fn usage_credits(u: &Value) -> f64 {
-    u["evren"]["credits_charged_cr"].as_str().and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0)
+    if let Some(cr) = u["evren"]["credits_charged_cr"].as_str().and_then(|x| x.parse::<f64>().ok()) {
+        return cr;
+    }
+    // OpenCode Go/Zen: report USD cost (list_cost) as cost units.
+    u["opencode"]["list_cost"].as_f64().or_else(|| u["cost"].as_f64()).unwrap_or(0.0)
 }
 
 fn log(state: &Arc<Mutex<AgentState>>, repaint: &Arc<dyn Fn() + Send + Sync>, kind: LineKind, text: impl Into<String>) {
@@ -941,6 +1072,11 @@ fn exec_tool(
             let summary = args["summary"].as_str().unwrap_or("blocked").to_string();
             (summary, true)
         }
+        "fetch_url" => {
+            let url = args["url"].as_str().ok_or("fetch_url: missing url")?;
+            let query = args["query"].as_str().unwrap_or("");
+            (fetch_url_text(url, query), false)
+        }
         "run_python" => {
             let code = args["code"].as_str().ok_or("run_python: missing code")?;
             let out = std::process::Command::new("timeout")
@@ -1182,6 +1318,8 @@ pub fn spawn_agent(
         ];
 
         let mut run_python_calls: u32 = 0;
+        let mut fetch_calls: u32 = 0;
+        let mut no_tool_streak: u32 = 0;
         for step_n in 0..cfg.max_steps {
             if state.lock().unwrap().stop {
                 break;
@@ -1208,7 +1346,7 @@ pub fn spawn_agent(
                 s.brain_secs += dt;
             }
             let msg = &resp["choices"][0]["message"];
-            let reasoning = msg.get("reasoning").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let reasoning = msg.get("reasoning").or_else(|| msg.get("reasoning_content")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             if !reasoning.is_empty() {
                 log(&state, &repaint, LineKind::Brain, format!("brain ({}): {}", dt, reasoning));
@@ -1222,11 +1360,23 @@ pub fn spawn_agent(
             }
             let tool_calls = msg.get("tool_calls").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             if tool_calls.is_empty() {
+                no_tool_streak += 1;
+                // Kiro backend is text-only by design: never stall-break it.
+                if no_tool_streak >= 3 && !cfg.kiro_brain {
+                    log(&state, &repaint, LineKind::Blocked, format!("BLOCKED: stalled — brain replied without a tool call 3 times in a row; last text: {}", content.chars().take(300).collect::<String>()));
+                    break;
+                }
                 log(&state, &repaint, LineKind::Brain, "(no tool call; continuing)");
                 messages.push(json!({"role": "assistant", "content": content}));
-                messages.push(json!({"role": "user", "content": "Continue: call a tool (screenshot, locate, click, ...) or done(summary=...)."}));
+                let nudge = if no_tool_streak >= 2 {
+                    "STOP deliberating in plain text. NOW either call done(summary=<your final answer>) if you have enough information, or blocked(summary=...) if you cannot proceed. Do not reply with plain text again."
+                } else {
+                    "Continue: call a tool (screenshot, locate, click, ...) or done(summary=...)."
+                };
+                messages.push(json!({"role": "user", "content": nudge}));
                 continue;
             }
+            no_tool_streak = 0;
             // assistant message goes into the history as-is (content + tool_calls)
             messages.push(json!({
                 "role": "assistant",
@@ -1268,12 +1418,18 @@ pub fn spawn_agent(
                 repaint();
                 let t_call = std::time::Instant::now();
                 let eyes_before = locate::eyes_totals();
-                let (result_text, is_done) = if name == "run_python" && run_python_calls >= 3 {
+                let (result_text, is_done) = if name == "fetch_url" && fetch_calls >= 6 {
+                    log(&state, &repaint, LineKind::Error, "   fetch_url budget exhausted (max 6 per task)");
+                    ("ERROR: fetch_url budget exhausted for this task (max 6). Synthesize an answer from what you already fetched and finish with done/blocked.".to_string(), false)
+                } else if name == "run_python" && run_python_calls >= 3 {
                     log(&state, &repaint, LineKind::Error, "   run_python budget exhausted (max 3 per task)");
                     ("ERROR: run_python budget exhausted for this task (max 3). Use built-in tools (ui_state/read_page/see/windows) or finish with done/blocked.".to_string(), false)
                 } else {
                     if name == "run_python" {
                         run_python_calls += 1;
+                    }
+                    if name == "fetch_url" {
+                        fetch_calls += 1;
                     }
                     match exec_tool(name, &args, &cfg, &state, &repaint, step_n + 1) {
                         Ok(r) => r,
@@ -1310,7 +1466,7 @@ pub fn spawn_agent(
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": result_text
+                    "content": cap_for_brain(&result_text)
                 }));
                 if is_done {
                     if name == "blocked" {

@@ -38,6 +38,7 @@ fn provider_key_names(provider: &str) -> &'static [&'static str] {
         "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "openrouter" => &["OPENROUTER_API_KEY"],
         "azure" => &["AZURE_OPENAI_API_KEY"],
+        "opencode-go" => &["OPENCODE_GO_API_KEY", "opencode_api_key", "OPENCODE_API_KEY"],
         "ollama" | "lmstudio" => &[],
         "custom" => &["CHEAP_SKYDIVE_CUSTOM_API_KEY", "EVREN_LLM_API_KEY"],
         _ => &["EVREN_LLM_API_KEY"],
@@ -91,6 +92,22 @@ fn resolve_key_with_source(provider: &str) -> (String, String) {
         }
         if let Some(v) = read_key_from_file(&home.join(".bashrc.user"), names) {
             return (v, ".bashrc.user".into());
+        }
+        if let Some(v) = read_key_from_file(&home.join(".bashrc"), names) {
+            return (v, ".bashrc".into());
+        }
+        if provider == "opencode-go" {
+            let p = home.join(".local/share/opencode/auth.json");
+            if let Ok(t) = std::fs::read_to_string(p) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                    if let Some(k) = v.get("opencode-go").and_then(|o| o.get("key")).and_then(|k| k.as_str()) {
+                        let k = k.trim();
+                        if !k.is_empty() {
+                            return (k.to_string(), "opencode auth.json".into());
+                        }
+                    }
+                }
+            }
         }
     }
     if matches!(provider, "evren" | "kiro" | "custom" | "") {
@@ -194,6 +211,7 @@ const PROVIDER_PRESETS: &[(&str, &str, &str, &str, bool)] = &[
     ("openai", "OpenAI", "https://api.openai.com/v1", "bearer", true),
     ("anthropic", "Anthropic", "https://api.anthropic.com/v1", "anthropic", false),
     ("gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "bearer", false),
+    ("opencode-go", "OpenCode Go", "https://opencode.ai/inference/go/openai/v1", "opencode-go", false),
     ("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "bearer", false),
     ("ollama", "Ollama (local)", "http://localhost:11434/v1", "bearer", false),
     ("lmstudio", "LM Studio (local)", "http://localhost:1234/v1", "bearer", false),
@@ -299,6 +317,7 @@ fn fetch_models_blocking(base_url: &str, auth_style: &str, api_key: &str) -> Res
             let body = resp.into_string().unwrap_or_default();
             let snippet: String = body.chars().take(200).collect();
             return Err(match code {
+                401 | 403 if body.contains("api_key_expired") => "API key expired — create a new API key in the OpenCode Console (or the provider's console) and paste it in the API key field above with Save key. Signing in again does not renew an OpenCode Go key.".into(),
                 401 | 403 => format!("Auth rejected (HTTP {code}) — check the API key. {snippet}"),
                 404 => format!("HTTP 404 at {url} — check base URL (needs /v1 or equivalent)."),
                 _ => format!("HTTP {code}: {snippet}"),
@@ -316,20 +335,36 @@ fn fetch_models_blocking(base_url: &str, auth_style: &str, api_key: &str) -> Res
             continue;
         }
         let caps = &m["capabilities"];
-        let mods: Vec<String> = m["modalities"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-            .unwrap_or_default();
+        // EVREN: capabilities.tools = bool, modalities = ["text","image",...]
+        // OpenCode Go/Zen: capabilities.tools.supported = bool, modalities = {input:[...], output:[...]}, type = chat|transcription|speech|...
+        let cap_flag = |key: &str| -> bool {
+            let v = &caps[key];
+            v.as_bool().unwrap_or_else(|| v["supported"].as_bool().unwrap_or(false))
+        };
+        let mods: Vec<String> = match &m["modalities"] {
+            serde_json::Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
+            serde_json::Value::Object(o) => o.get("input").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let mtype = m["type"].as_str().unwrap_or("");
         let id_lower = id.to_lowercase();
-        let tts = id_lower.contains("tts") || id_lower.contains("vox") || id_lower.contains("speech")
+        let legacy_tts = id_lower.contains("tts") || id_lower.contains("vox") || id_lower.contains("speech")
             || (mods.iter().any(|x| x == "audio") && !id_lower.contains("asr") && !id_lower.contains("whisper") && !id_lower.contains("transcribe"));
+        let tts = if mtype.is_empty() { legacy_tts } else { mtype == "speech" };
+        let audio = if mtype == "transcription" {
+            true
+        } else if !mtype.is_empty() {
+            false
+        } else {
+            mods.iter().any(|x| x == "audio") && !tts
+        };
         out.push(ModelInfo {
             id,
-            tools: caps["tools"].as_bool().unwrap_or(false),
-            vision: caps["vision"].as_bool().unwrap_or(false) || mods.iter().any(|x| x == "image"),
-            audio: mods.iter().any(|x| x == "audio") && !tts,
+            tools: cap_flag("tools"),
+            vision: cap_flag("vision") || mods.iter().any(|x| x.starts_with("image")),
+            audio,
             tts,
-            thinking: caps["thinking"].as_bool().unwrap_or(false),
+            thinking: cap_flag("thinking") || cap_flag("reasoning"),
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -484,7 +519,7 @@ impl Settings {
                 }
             }
         }
-        let valid_auth = matches!(self.auth_style.as_str(), "x-api-key" | "bearer" | "anthropic" | "api-key" | "kiro");
+        let valid_auth = matches!(self.auth_style.as_str(), "x-api-key" | "bearer" | "anthropic" | "api-key" | "kiro" | "opencode-go");
         if self.provider == "custom" {
             if !valid_auth {
                 self.auth_style = "x-api-key".into();
@@ -599,6 +634,7 @@ const VERSION_HELP: &str = concat!(
     "  cheap-skydive sessions list [--json]      List recorded runs (GUI + CLI history)\n",
     "  cheap-skydive sessions show <prefix>      Show one recorded run by started-timestamp prefix\n",
     "  cheap-skydive sessions delete <prefix>    Delete recorded run(s) matching the prefix\n",
+    "  cheap-skydive models [provider] [--json]  List a provider's live models with capability flags\n",
     "  cheap-skydive set-key <provider> <key>    Save a provider API key to ~/.config/evren/keys.env\n",
     "  cheap-skydive clear-key <provider>        Remove a provider API key from keys.env\n",
     "  cheap-skydive --help | --version\n",
@@ -628,6 +664,60 @@ fn final_answer(s: &AgentState) -> (String, bool) {
         }
     }
     (String::new(), false)
+}
+
+/// `cheap-skydive models [provider] [--json]` — fetch and print a provider's
+/// live model catalog with capability flags (brain/vision/asr/tts/thinking).
+fn cli_models(args: &[String]) -> i32 {
+    let json_out = args.iter().skip(2).any(|a| a == "--json");
+    let mut provider: Option<String> = None;
+    for a in args.iter().skip(2) {
+        if !a.starts_with('-') {
+            provider = Some(a.clone());
+            break;
+        }
+    }
+    let loaded = Settings::load("");
+    let provider = provider.unwrap_or_else(|| if loaded.provider.is_empty() { "evren".into() } else { loaded.provider.clone() });
+    let Some((id, label, base, auth, _)) = preset(&provider).map(|p| (p.0, p.1, p.2, p.3, p.4)) else {
+        eprintln!("unknown provider {provider:?}");
+        return 2;
+    };
+    let base = if id == "custom" || id == "azure" || id == "kiro" { loaded.base_url.clone() } else { base.to_string() };
+    let auth = if id == "custom" { loaded.effective_auth() } else { auth.to_string() };
+    if base.is_empty() || base.contains("YOUR-RESOURCE") {
+        eprintln!("provider {label}: no base URL configured");
+        return 2;
+    }
+    let key = load_api_key_for(&provider);
+    if key.is_empty() && !matches!(provider.as_str(), "ollama" | "lmstudio") {
+        eprintln!("no API key configured for {label} — paste one in Settings or run `cheap-skydive set-key {provider} <key>`");
+        return 1;
+    }
+    let key = if key.is_empty() { "local".to_string() } else { key };
+    match fetch_models_blocking(&base, &auth, &key) {
+        Ok(list) => {
+            if json_out {
+                let arr: Vec<serde_json::Value> = list.iter().map(|m| serde_json::json!({
+                    "id": m.id, "tools": m.tools, "vision": m.vision, "audio": m.audio, "tts": m.tts, "thinking": m.thinking
+                })).collect();
+                println!("{}", serde_json::to_string_pretty(&arr).unwrap_or_default());
+            } else {
+                println!("{} ({} models from {})", label, list.len(), base);
+                for m in &list {
+                    let mut flags = Vec::new();
+                    if m.tools { flags.push("tools"); }
+                    if m.vision { flags.push("vision"); }
+                    if m.audio { flags.push("asr"); }
+                    if m.tts { flags.push("tts"); }
+                    if m.thinking { flags.push("thinking"); }
+                    println!("{:<34} {}", m.id, flags.join(","));
+                }
+            }
+            0
+        }
+        Err(e) => { eprintln!("{e}"); 1 }
+    }
 }
 
 fn cli_run(args: &[String]) -> i32 {
@@ -1048,10 +1138,12 @@ impl App {
             }
             // transcribe in background
             let path = self.rec_path.clone();
-            let api_key = self.api_key.clone();
-            let base = self.settings.base_url.clone();
-            let model = self.settings.asr_model.clone();
-            let auth_style = self.settings.effective_auth();
+            let (base, api_key, auth_style, model) = if self.settings.asr_models().is_empty() && self.settings.provider != "evren" {
+                // Provider has no ASR models (e.g. OpenCode Go): keep dictation on EVREN.
+                ("https://evren-llmapi.ssyz.org.tr/v1".to_string(), load_api_key_for("evren"), "x-api-key".to_string(), "qwen3-asr-1.7b".to_string())
+            } else {
+                (self.settings.base_url.clone(), self.api_key.clone(), self.settings.effective_auth(), self.settings.asr_model.clone())
+            };
             let (tx, rx) = mpsc::channel();
             self.asr_rx = Some(rx);
             self.asr_busy = true;
@@ -1944,7 +2036,7 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         ui.label("Auth style:");
                         egui::ComboBox::from_id_salt("auth-style").selected_text(self.settings.auth_style.clone()).show_ui(ui, |ui| {
-                            for a in ["x-api-key", "bearer", "api-key", "anthropic"] {
+                            for a in ["x-api-key", "bearer", "api-key", "anthropic", "opencode-go"] {
                                 if ui.selectable_label(self.settings.auth_style == a, a).clicked() {
                                     self.settings.auth_style = a.to_string();
                                     self.settings.request_models();
@@ -2395,6 +2487,7 @@ fn main() -> eframe::Result<()> {
                 println!("cleared {env_name} from ~/.config/evren/keys.env");
                 std::process::exit(0);
             }
+            "models" => std::process::exit(cli_models(&args)),
             "run" | "agent" => std::process::exit(cli_run(&args)),
             "sessions" => std::process::exit(cli_sessions(&args)),
             other if other.starts_with('-') => {

@@ -29,9 +29,23 @@ pub fn eyes_totals() -> (u64, u64, f64) {
     )
 }
 
+/// Stable per-process session id for the OpenCode Go gateway
+/// (`x-opencode-session` is required for routing + prompt caching).
+fn opencode_session_id() -> &'static str {
+    use std::sync::OnceLock;
+    static SID: OnceLock<String> = OnceLock::new();
+    SID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("cheap-skydive-{:x}-{:x}", nanos, std::process::id())
+    })
+}
+
 pub fn auth_header_name(style: &str) -> &'static str {
     match style {
-        "bearer" => "Authorization",
+        "bearer" | "opencode-go" => "Authorization",
         "api-key" => "api-key",
         _ => "X-API-Key",
     }
@@ -39,13 +53,17 @@ pub fn auth_header_name(style: &str) -> &'static str {
 
 pub fn auth_header_value(style: &str, key: &str) -> String {
     match style {
-        "bearer" => format!("Bearer {}", if key.is_empty() { "ollama" } else { key }),
+        "bearer" | "opencode-go" => format!("Bearer {}", if key.is_empty() { "ollama" } else { key }),
         _ => key.to_string(),
     }
 }
 
 pub fn apply_auth(req: ureq::Request, style: &str, key: &str) -> ureq::Request {
     match style {
+        "opencode-go" => req
+            .set("Authorization", &format!("Bearer {key}"))
+            .set("x-opencode-session", opencode_session_id())
+            .set("User-Agent", "cheap-skydive/0.2"),
         "bearer" => req.set("Authorization", &format!("Bearer {}", if key.is_empty() { "ollama" } else { key })),
         "anthropic" => req
             .set("x-api-key", key)
@@ -162,9 +180,7 @@ pub fn ask(cfg: &LocateConfig, prompt: &str, images: &[RgbImage]) -> Result<(Str
     });
     let url = format!("{}/chat/completions", cfg.base_url);
     let t0 = std::time::Instant::now();
-    let resp = ureq::post(&url)
-        .set(auth_header_name(&cfg.auth_style), &auth_header_value(&cfg.auth_style, &cfg.api_key))
-        .set("Content-Type", "application/json")
+    let resp = apply_auth(ureq::post(&url).set("Content-Type", "application/json"), &cfg.auth_style, &cfg.api_key)
         .timeout(std::time::Duration::from_secs(120))
         .send_json(body)
         .map_err(|e| match e {
@@ -350,9 +366,7 @@ pub fn describe(cfg: &LocateConfig, prompt: &str, im: &RgbImage, max_tokens: u32
     });
     let url = format!("{}/chat/completions", cfg.base_url);
     let t0 = std::time::Instant::now();
-    let resp = ureq::post(&url)
-        .set(auth_header_name(&cfg.auth_style), &auth_header_value(&cfg.auth_style, &cfg.api_key))
-        .set("Content-Type", "application/json")
+    let resp = apply_auth(ureq::post(&url).set("Content-Type", "application/json"), &cfg.auth_style, &cfg.api_key)
         .timeout(std::time::Duration::from_secs(120))
         .send_json(body)
         .map_err(|e| match e {
