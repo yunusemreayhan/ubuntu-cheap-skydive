@@ -39,6 +39,7 @@ fn provider_key_names(provider: &str) -> &'static [&'static str] {
         "openrouter" => &["OPENROUTER_API_KEY"],
         "azure" => &["AZURE_OPENAI_API_KEY"],
         "ollama" | "lmstudio" => &[],
+        "custom" => &["CHEAP_SKYDIVE_CUSTOM_API_KEY", "EVREN_LLM_API_KEY"],
         _ => &["EVREN_LLM_API_KEY"],
     }
 }
@@ -73,29 +74,88 @@ fn read_key_from_file(path: &Path, names: &[&str]) -> Option<String> {
     None
 }
 
-fn load_api_key_for(provider: &str) -> String {
+fn resolve_key_with_source(provider: &str) -> (String, String) {
     let names = provider_key_names(provider);
     for n in names {
         if let Ok(v) = std::env::var(n) {
             let v = v.trim();
             if !v.is_empty() {
-                return v.to_string();
+                return (v.to_string(), "env".into());
             }
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
         if let Some(v) = read_key_from_file(&home.join(".config/evren/keys.env"), names) {
-            return v;
+            return (v, "keys.env".into());
         }
         if let Some(v) = read_key_from_file(&home.join(".bashrc.user"), names) {
-            return v;
+            return (v, ".bashrc.user".into());
         }
     }
     if matches!(provider, "evren" | "kiro" | "custom" | "") {
-        return load_api_key();
+        let k = load_api_key();
+        if !k.is_empty() {
+            return (k, "env/keys.env".into());
+        }
     }
-    String::new()
+    (String::new(), "missing".into())
+}
+
+fn load_api_key_for(provider: &str) -> String {
+    resolve_key_with_source(provider).0
+}
+
+/// Normalize a pasted key: trim, strip `export NAME=` / `NAME=` / `Bearer ` prefixes and quotes.
+fn normalize_key_input(raw: &str, provider: &str) -> String {
+    let mut t = raw.trim().to_string();
+    if let Some(rest) = t.strip_prefix("export ") {
+        t = rest.trim().to_string();
+    }
+    if let Some(rest) = t.strip_prefix("Bearer ") {
+        t = rest.trim().to_string();
+    }
+    if let Some((k, v)) = t.split_once('=') {
+        let k = k.trim();
+        if provider_key_names(provider).contains(&k) { t = v.trim().to_string(); }
+    }
+    let t = t.trim_matches(|c| c == '"' || c == '\'').trim().to_string();
+    t.split_whitespace().next().unwrap_or("").to_string()
+}
+
+/// Upsert (or delete, when value is None) one KEY=VALUE line in keys.env,
+/// preserving other lines/comments; atomic temp+rename, chmod 0600.
+fn write_key_to_file(path: &Path, name: &str, value: Option<&str>) {
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|l| {
+            let t = l.trim().strip_prefix("export ").unwrap_or(l.trim());
+            !t.starts_with(&format!("{name}="))
+        })
+        .map(|l| l.to_string())
+        .collect();
+    if let Some(v) = value {
+        lines.push(format!("{name}={v}"));
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let content = if lines.is_empty() { String::new() } else { lines.join("\n") + "\n" };
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, &content).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn keys_env_path() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    home.join(".config/evren/keys.env")
 }
 
 /// (base_url, auth_style, api_key, tts_base_url, tts_api_key, tts_auth_style, kiro_brain)
@@ -328,7 +388,7 @@ impl Settings {
         if api_key.is_empty() && !local {
             let names = provider_key_names(&self.provider).join(" or ");
             let label = preset(&self.provider).map(|p| p.1).unwrap_or(self.provider.as_str());
-            self.models_error = format!("No API key configured for {label}. Set {names} in the environment or ~/.config/evren/keys.env (or ~/.bashrc.user), then press Reload.");
+            self.models_error = format!("No API key configured for {label}. Paste it in the API key field above and press Save key (or set {names} in ~/.config/evren/keys.env), then press Reload models.");
             self.revalidate_selections();
             return;
         }
@@ -539,6 +599,8 @@ const VERSION_HELP: &str = concat!(
     "  cheap-skydive sessions list [--json]      List recorded runs (GUI + CLI history)\n",
     "  cheap-skydive sessions show <prefix>      Show one recorded run by started-timestamp prefix\n",
     "  cheap-skydive sessions delete <prefix>    Delete recorded run(s) matching the prefix\n",
+    "  cheap-skydive set-key <provider> <key>    Save a provider API key to ~/.config/evren/keys.env\n",
+    "  cheap-skydive clear-key <provider>        Remove a provider API key from keys.env\n",
     "  cheap-skydive --help | --version\n",
     "\n",
     "Run options:\n",
@@ -818,6 +880,10 @@ struct App {
     delete_all_armed: bool,
     delete_all_at: std::time::Instant,
     last_refresh: std::time::Instant,
+    key_input: String,
+    key_reveal: bool,
+    key_clear_armed: bool,
+    key_clear_at: Option<std::time::Instant>,
     // dictation
     recorder: Option<std::process::Child>,
     rec_path: PathBuf,
@@ -870,6 +936,10 @@ impl App {
             delete_all_armed: false,
             delete_all_at: std::time::Instant::now(),
             last_refresh: std::time::Instant::now(),
+            key_input: String::new(),
+            key_reveal: false,
+            key_clear_armed: false,
+            key_clear_at: None,
             recorder: None,
             rec_path: std::env::temp_dir().join("cheap-skydive-dictation.wav"),
             asr_rx: None,
@@ -1805,6 +1875,9 @@ impl eframe::App for App {
                                     self.settings.brain_model = "kiro-agent".to_string();
                                 }
                                 self.settings.auth_style = auth.to_string();
+                                self.key_input.clear();
+                                self.key_reveal = false;
+                                self.key_clear_armed = false;
                                 self.api_key = load_api_key_for(id);
                                 self.settings.request_models();
                                 self.settings.save();
@@ -1838,12 +1911,76 @@ impl eframe::App for App {
                 if self.settings.provider == "kiro" {
                     ui.small("Brain runs through the local kiro-cli binary (text mode, no tool calls); eyes/ASR/TTS use EVREN. Type a kiro model id in the brain field if desired.");
                 }
-                ui.horizontal(|ui| {
-                    ui.label(format!("API key: {}", if self.api_key.is_empty() { "MISSING (~/.config/evren/keys.env)" } else { "ok (from ~/.config/evren/keys.env)" }));
-                    if ui.add_enabled(!self.settings.models_loading, egui::Button::new("Reload models")).clicked() {
-                        self.settings.request_models();
-                    }
-                });
+                if self.settings.provider == "kiro" {
+                    ui.small("API key: managed by kiro-cli login (not needed here).");
+                } else if matches!(self.settings.provider.as_str(), "ollama" | "lmstudio") {
+                    ui.small("API key: not needed for local providers.");
+                } else {
+                    let (resolved_key, source) = resolve_key_with_source(&self.settings.provider);
+                    ui.horizontal(|ui| {
+                        ui.label("API key:");
+                        if resolved_key.is_empty() {
+                            ui.colored_label(egui::Color32::from_rgb(240, 90, 90), "● MISSING");
+                        } else {
+                            let last4: String = resolved_key.chars().rev().take(4).collect::<String>().chars().rev().collect();
+                            ui.colored_label(egui::Color32::from_rgb(120, 220, 120), format!("● {source} ·…{last4}"));
+                        }
+                        if ui.add_enabled(!self.settings.models_loading, egui::Button::new("Reload models")).clicked() {
+                            self.settings.request_models();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(egui::TextEdit::singleline(&mut self.key_input).password(!self.key_reveal).hint_text("Paste API key (Ctrl+V), then Save key").desired_width(250.0));
+                        let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.button(if self.key_reveal { "Hide" } else { "Show" }).clicked() {
+                            self.key_reveal = !self.key_reveal;
+                        }
+                        if ui.button("Paste").clicked() {
+                            for (prog, pargs) in [("wl-paste", &["--no-newline"][..]), ("xclip", &["-selection", "clipboard", "-o"][..])] {
+                                if let Ok(out) = std::process::Command::new(prog).args(pargs).output() {
+                                    let t = String::from_utf8_lossy(&out.stdout).to_string();
+                                    if !t.trim().is_empty() {
+                                        self.key_input = t;
+                                        self.key_reveal = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if ui.button("Save key").clicked() || enter {
+                            let value = normalize_key_input(&self.key_input, &self.settings.provider);
+                            if !value.is_empty() {
+                                let env_name = provider_key_names(&self.settings.provider).first().copied().unwrap_or("EVREN_LLM_API_KEY");
+                                write_key_to_file(&keys_env_path(), env_name, Some(&value));
+                                self.api_key = value;
+                                self.key_input.clear();
+                                self.key_reveal = false;
+                                self.settings.request_models();
+                            }
+                        }
+                        let clear_label = if self.key_clear_armed { "Confirm clear?" } else { "Clear" };
+                        if ui.button(clear_label).clicked() {
+                            if self.key_clear_armed {
+                                let env_name = provider_key_names(&self.settings.provider).first().copied().unwrap_or("EVREN_LLM_API_KEY");
+                                write_key_to_file(&keys_env_path(), env_name, None);
+                                self.key_clear_armed = false;
+                                self.api_key = load_api_key_for(&self.settings.provider);
+                                self.settings.request_models();
+                            } else {
+                                self.key_clear_armed = true;
+                                self.key_clear_at = Some(std::time::Instant::now());
+                            }
+                        }
+                        if self.key_clear_armed {
+                            if let Some(at) = self.key_clear_at {
+                                if at.elapsed() > std::time::Duration::from_secs(3) {
+                                    self.key_clear_armed = false;
+                                }
+                            }
+                        }
+                    });
+                    ui.small("Saved keys go to ~/.config/evren/keys.env (owner-only, plaintext). Environment variables take precedence over the saved key.");
+                }
                 if self.settings.models_loading {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -1867,6 +2004,7 @@ impl eframe::App for App {
                             }
                         }
                     });
+                if !self.settings.models.is_empty() && !self.settings.brain_model.is_empty() && !brain.contains(&self.settings.brain_model) { ui.colored_label(egui::Color32::from_rgb(230, 170, 60), format!("{} not in {} list — may not exist or lack this capability", self.settings.brain_model, self.settings.provider)); }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Vision (VLM) model:");
@@ -1878,6 +2016,7 @@ impl eframe::App for App {
                             }
                         }
                     });
+                if !self.settings.models.is_empty() && !self.settings.eye_model.is_empty() && !vision.contains(&self.settings.eye_model) { ui.colored_label(egui::Color32::from_rgb(230, 170, 60), format!("{} not in {} list — may not exist or lack this capability", self.settings.eye_model, self.settings.provider)); }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Dictation (ASR) model:");
@@ -1889,6 +2028,7 @@ impl eframe::App for App {
                             }
                         }
                     });
+                if !self.settings.models.is_empty() && !self.settings.asr_model.is_empty() && !asr.contains(&self.settings.asr_model) { ui.colored_label(egui::Color32::from_rgb(230, 170, 60), format!("{} not in {} list — may not exist or lack this capability", self.settings.asr_model, self.settings.provider)); }
                 });
                 {
                     let tts = self.settings.tts_models();
@@ -1903,6 +2043,7 @@ impl eframe::App for App {
                             }
                         });
                     });
+                    if !self.settings.models.is_empty() && !self.settings.tts_model.is_empty() && !tts.contains(&self.settings.tts_model) { ui.colored_label(egui::Color32::from_rgb(230, 170, 60), format!("{} not in {} list — may not exist or lack this capability", self.settings.tts_model, self.settings.provider)); }
                     if tts.is_empty() {
                         ui.small("No TTS models listed for this provider — speaking falls back to EVREN voxcpm2 if an EVREN key is available.");
                     }
@@ -2144,6 +2285,33 @@ fn main() -> eframe::Result<()> {
                 std::process::exit(0);
             }
             "locate-image" => std::process::exit(cli_locate(&args)),
+            "set-key" => {
+                if args.len() < 4 {
+                    eprintln!("usage: cheap-skydive set-key <provider> <key>");
+                    std::process::exit(2);
+                }
+                let provider = args[2].clone();
+                let value = normalize_key_input(&args[3..].join(" "), &provider);
+                if value.is_empty() {
+                    eprintln!("empty key");
+                    std::process::exit(2);
+                }
+                let env_name = provider_key_names(&provider).first().copied().unwrap_or("EVREN_LLM_API_KEY");
+                write_key_to_file(&keys_env_path(), env_name, Some(&value));
+                println!("saved {env_name} to ~/.config/evren/keys.env");
+                std::process::exit(0);
+            }
+            "clear-key" => {
+                if args.len() < 3 {
+                    eprintln!("usage: cheap-skydive clear-key <provider>");
+                    std::process::exit(2);
+                }
+                let provider = args[2].clone();
+                let env_name = provider_key_names(&provider).first().copied().unwrap_or("EVREN_LLM_API_KEY");
+                write_key_to_file(&keys_env_path(), env_name, None);
+                println!("cleared {env_name} from ~/.config/evren/keys.env");
+                std::process::exit(0);
+            }
             "run" | "agent" => std::process::exit(cli_run(&args)),
             "sessions" => std::process::exit(cli_sessions(&args)),
             other if other.starts_with('-') => {
