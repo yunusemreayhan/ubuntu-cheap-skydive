@@ -1671,6 +1671,21 @@ fn copy_text_to_clipboard(ctx: &egui::Context, text: &str) {
     }
 }
 
+fn paste_from_clipboard() -> Option<String> {
+    for (prog, args) in [
+        ("wl-paste", &["--no-newline"][..]),
+        ("xclip", &["-selection", "clipboard", "-o"][..]),
+    ] {
+        if let Ok(out) = std::process::Command::new(prog).args(args).output() {
+            let t = String::from_utf8_lossy(&out.stdout).to_string();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
 /// Right-click menu with "Copy" for a piece of text (conversation bubbles etc.).
 fn add_copy_menu(resp: &egui::Response, text: &str) {
     let owned = text.to_string();
@@ -1725,10 +1740,27 @@ fn bubble(ui: &mut egui::Ui, text: &str, fill: egui::Color32, text_color: egui::
     if let Some(r) = &label_resp {
         add_copy_menu(r, text);
     }
+    if right {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            if ui.small_button("Copy").clicked() {
+                copy_text_to_clipboard(ui.ctx(), text);
+            }
+        });
+    } else if ui.small_button("Copy").clicked() {
+        copy_text_to_clipboard(ui.ctx(), text);
+    }
     ui.add_space(4.0);
 }
 
 fn render_tool_details(ui: &mut egui::Ui, t: &ToolEvent) {
+    ui.horizontal(|ui| {
+        if ui.small_button("Copy result").clicked() {
+            copy_text_to_clipboard(ui.ctx(), &t.result);
+        }
+        if ui.small_button("Copy args").clicked() {
+            copy_text_to_clipboard(ui.ctx(), &pretty_args(&t.args));
+        }
+    });
     egui::Grid::new(format!("tool-grid-{}", t.id)).num_columns(2).show(ui, |ui| {
         ui.strong("Used by");
         let r = ui.label(&t.agent);
@@ -2095,9 +2127,18 @@ impl eframe::App for App {
                 let edit = egui::TextEdit::multiline(&mut self.input)
                     .hint_text("Message…  e.g. open Teams and say hi to Yunus Ayhan  (Enter = send, Shift+Enter = new line)")
                     .desired_rows(2)
-                    .desired_width(ui.available_width() - 90.0);
+                    .desired_width(ui.available_width() - 185.0);
                 let resp = ui.add(edit);
                 add_copy_menu(&resp, &self.input.clone());
+                if ui.small_button("Copy").clicked() {
+                    copy_text_to_clipboard(ctx, &self.input.clone());
+                }
+                if ui.small_button("Paste").clicked() {
+                    if let Some(t) = paste_from_clipboard() {
+                        self.input.push_str(&t);
+                    }
+                    resp.request_focus();
+                }
                 let enter_send = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
                 if ui.add_enabled(!snapshot.running, egui::Button::new("Send")).clicked() || enter_send {
                     self.send_prompt(ctx);
@@ -2228,6 +2269,9 @@ impl eframe::App for App {
                                 egui::CollapsingHeader::new(format!("Thoughts ({}) — not part of the conversation", thoughts.len()))
                                     .id_salt(("thoughts", self.selected, seg_i))
                                     .show(ui, |ui| {
+                                        if ui.small_button("Copy all thoughts").clicked() {
+                                            copy_text_to_clipboard(ui.ctx(), &thoughts.join("\n"));
+                                        }
                                         for t in &thoughts {
                                             let r = ui.add(egui::Label::new(egui::RichText::new(*t).color(line_color(LineKind::Brain)).size(12.0)).wrap().selectable(true));
                                             add_copy_menu(&r, t);
