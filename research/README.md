@@ -60,6 +60,7 @@ research field, and a concrete redesign/roadmap for `cheap-skydive`.
 | `04-grounding-models-and-methods.md` | Why small VLMs fail at coordinates; a11y coverage numbers; OCR/CV/SoM; grounding models; computer-use APIs' coordinate rules; benchmarks; Anthropic's measured do/don't list |
 | `05-current-repo-assessment.md` | What `cheap-skydive` does today, file by file; gaps vs the field; the grounding trials already recorded in `docs/grounding_trials.md` |
 | `06-design-and-roadmap.md` | Target architecture, schemas, tool surface, decision table, phased plan, benchmark plan, immediate next steps |
+| `07-canvas-drawing-and-schematics.md` | Canvas/whiteboard apps, drag-and-drop, freehand strokes and circuit-schematic drawing: three channels, world-coordinate canvas model, verification, KiCad/Excalidraw/Blender workflows |
 | `sources.md` | All URLs |
 
 ## Confidence labels used in these files
