@@ -181,6 +181,9 @@ detection stage is valuable, VLM candidate elimination is not yet reliable
 enough to override hybrid; ACE hook removed from the shipped locator.
 Full trial log (all algorithms, results, advisor consultations):
 [`docs/grounding_trials.md`](docs/grounding_trials.md).
+Architecture research and redesign plan — how OpenAI Skydive, Sunshine-class streaming
+stacks and open-source desktop agents actually do observation, grounding and action,
+plus the concrete roadmap for this repo: [`research/README.md`](research/README.md).
 
 ## Rust input backend fix
 
