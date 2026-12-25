@@ -61,6 +61,7 @@ research field, and a concrete redesign/roadmap for `cheap-skydive`.
 | `05-current-repo-assessment.md` | What `cheap-skydive` does today, file by file; gaps vs the field; the grounding trials already recorded in `docs/grounding_trials.md` |
 | `06-design-and-roadmap.md` | Target architecture, schemas, tool surface, decision table, phased plan, benchmark plan, immediate next steps |
 | `07-canvas-drawing-and-schematics.md` | Canvas/whiteboard apps, drag-and-drop, freehand strokes and circuit-schematic drawing: three channels, world-coordinate canvas model, verification, KiCad/Excalidraw/Blender workflows |
+| `08-mobile-cad-multicursor.md` | Concrete code paths: AppAgent/DroidRun/WDA on mobile; CAD via FreeCAD/Blender/KiCad/AutoCAD APIs; multi-cursor/multi-select and multi-agent input serialization |
 | `sources.md` | All URLs |
 
 ## Confidence labels used in these files
