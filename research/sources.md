@@ -79,3 +79,15 @@
 - `docs/grounding_trials.md` — previous trial report and numbers
 - `proto/*.py` — prototypes referenced in that report
 - `README.md` — feature history up to 2026-12-19
+
+## Plain-language explainers (found via web search)
+
+- https://www.utilix.tech/blog/computer-use-agents-screenshots-accessibility-trees-grounding
+- https://llm.guide/computer-use-agents
+- https://cseweb.ucsd.edu/~yiying/cse291a-fall25/reading/cua.pdf
+- https://jatinbansal.com/ai-engineering/computer-use-agents/
+- https://derob98.github.io/ailmanac/docs/models/desktop-agents-accessibility-tree/
+- https://hiringsai.com/blog/how-agents-see-a-screen/
+- https://docs.kicad.org/10.0/en/cli/cli.html (kicad-cli sch erc / export netlist)
+- https://dev-docs.kicad.org/en/file-formats/sexpr-schematic/index.html
+- https://plus.excalidraw.com/docs/sdk/codebase/json-schema
